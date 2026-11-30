@@ -448,3 +448,66 @@ test.describe('the payer is busy', () => {
     await page.unroute('**/api/runs');
   });
 });
+
+// Second UI pass (#437): journeys that passed in exploration and had no test yet.
+for (const payer of [
+  { id: 'fabrikam-synthetic', name: 'Fabrikam Benefits (synthetic)' },
+  { id: 'tailspin-synthetic', name: 'Tailspin Health Plan (synthetic)' },
+]) {
+  test(`J01 ${payer.id} completes a healthy run that reopens after reload`, async ({ page }) => {
+    await ready(page);
+    await page.locator(`input[value="${payer.id}"]`).check();
+    await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+    const result = await runOnboarding(page);
+    expect(result.payerId).toBe(payer.id);
+    await expect(page.locator('#run-status')).toHaveText('Done: no failures.');
+    await expect(page.locator('#steps > li')).not.toHaveCount(0);
+    await expect(page.locator('#steps .failed')).toHaveCount(0);
+    await expect(page.locator('#verdict-word')).toHaveText(/^Pass/);
+    await expect(page.locator('#results-heading')).toBeFocused();
+    await expect(page.locator('#run-meta')).toContainText(payer.name);
+    await audit('run.completed', result.runId, payer.id);
+    await reopen(page, result.runId);
+    await expect(page.locator('#run-meta')).toContainText(payer.name);
+    await expect(page.locator('#verdict-word')).toHaveText(/^Pass/);
+    await auditEvent('run.read', result.runId);
+  });
+}
+
+test('J04 returning to SANDBOX after a STAGING run runs healthy again, and both stay in history', async ({ page }) => {
+  await ready(page);
+  await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+  const environment = page.getByRole('combobox', { name: 'Environment', exact: true });
+  await environment.selectOption('STAGING');
+  const staging = await runOnboarding(page);
+  await expect(page.locator('#verdict-word')).toHaveText('Fail · broke at Resolve connection');
+  await environment.selectOption('SANDBOX');
+  const sandbox = await runOnboarding(page);
+  await expect(page.locator('#run-status')).toHaveText('Done: no failures.');
+  await audit('run.completed', sandbox.runId, 'northwind-synthetic');
+  await page.reload();
+  for (const id of [staging.runId, sandbox.runId]) {
+    await expect(page.locator(`#recent-runs option[value="${id}"]`)).toBeAttached();
+  }
+  await page.getByLabel('Recent runs').selectOption(staging.runId);
+  await expect(page.locator('#run-meta')).toContainText('STAGING');
+  await page.getByLabel('Recent runs').selectOption(sandbox.runId);
+  await expect(page.locator('#run-meta')).toContainText('SANDBOX');
+});
+
+test.describe('the run request cannot reach the server', () => {
+  test.use({ expectedErrors: [/Failed to load resource|ERR_FAILED|ERR_CONNECTION_REFUSED|Load failed|Could not connect/] });
+
+  test('the status line shows a readable error, the form stays usable and the next run works', async ({ page }) => {
+    await ready(page);
+    await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+    await page.route('**/api/runs', route => route.request().method() === 'POST' ? route.abort('connectionrefused') : route.continue());
+    await page.getByRole('button', { name: 'Run onboarding' }).click();
+    await expect(page.locator('#run-status')).toHaveText(/^Run failed: \S/);
+    await expect(page.getByRole('button', { name: 'Run onboarding' })).toBeEnabled();
+    await expect(page.getByLabel('Sample request')).toHaveValue('order-sign-hospital-bed');
+    await page.unroute('**/api/runs');
+    await runOnboarding(page);
+    await expect(page.locator('#run-status')).toHaveText('Done: no failures.');
+  });
+});
