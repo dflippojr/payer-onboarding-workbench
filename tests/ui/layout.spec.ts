@@ -1,6 +1,16 @@
 import { test, expect, ready, runOnboarding, openDrawer } from './fixtures';
 import type { Page } from '@playwright/test';
 
+/** The breakpoints every state of / is checked at (#437). */
+const widths = [320, 375, 768, 1440];
+async function noOverflowAt(page: Page, width: number, height = 900) {
+  await page.setViewportSize({ width, height });
+  await page.evaluate(() => document.fonts.ready);
+  await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    { message: `horizontal overflow at ${width}x${height}` }).toBe(true);
+}
+
 for (const state of ['initial', 'results']) {
   test('primary page ' + state + ' has no horizontal overflow at required breakpoints', async ({ page }) => {
     await ready(page);
@@ -9,12 +19,7 @@ for (const state of ['initial', 'results']) {
       await runOnboarding(page);
       await page.getByText('Step details', { exact: true }).first().click();
     }
-    for (const width of [320, 375, 768, 1440]) {
-      await page.setViewportSize({ width, height: 900 });
-      await page.evaluate(() => document.fonts.ready);
-      await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
-      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    }
+    for (const width of widths) await noOverflowAt(page, width);
   });
 }
 
@@ -118,14 +123,6 @@ test('a drawer keeps its name on one line when the fault that is on has a long n
 // Second UI pass (#437): the failing, comparison and running states of / had no breakpoint test.
 // These assert page-level reflow only. The Checks that changed table scrolls inside its own container
 // at 320 px; its readability at phone widths is tracked in #439.
-const widths = [320, 375, 768, 1440];
-async function noOverflowAt(page: Page, width: number, height = 900) {
-  await page.setViewportSize({ width, height });
-  await page.evaluate(() => document.fonts.ready);
-  await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    { message: `horizontal overflow at ${width}x${height}` }).toBe(true);
-}
 async function failingRun(page: Page) {
   await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
   await openDrawer(page, 'Payer faults');
