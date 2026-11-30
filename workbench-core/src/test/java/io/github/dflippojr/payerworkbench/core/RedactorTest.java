@@ -1884,6 +1884,102 @@ class RedactorTest {
     }
 
     @Test
+    void readsUnicodeFormatAndControlSeparatorsBeforeAFieldsColonAsWhitespaceAndWritesTheOutputsForTheScanner()
+            throws Exception {
+        // #368 (owner decision 2026-11-30, option 3): between a generic secret field's closing quote and its colon, the
+        // Redactor reads every Unicode separator character as it reads a space there: Java's whitespace, every space,
+        // line and paragraph separator, NEL, and every format character. Each is generated from its Unicode category, so
+        // the whole class is covered. Every shape that masks the value with a space there must mask it with each of these
+        // characters there too, as spelled and, inside a JSON string, also as a unicode escape, at JSON-in-string levels
+        // 0 to 2, braced or not, after prose or not. The outputs must match the committed
+        // scanner-grids/generic-separator-unicode-grid.json.gz, where replay/test/leaks.test.mjs checks that the check
+        // accepts every one of them at all three entry points.
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85
+                    || Character.getType(c) == Character.FORMAT) {
+                separators.add(c);
+            }
+        }
+        assertEquals(199, separators.size());
+        List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey");
+        String value = "s3p4r4t0r";
+        List<String> values = List.of("null", "\"" + Redactor.MASK + "\"", "\"" + value + "\"", value);
+        List<String[]> pairs = new ArrayList<>();
+        List<String> wrong = new ArrayList<>();
+        int shapes = 0;
+        for (int separator : separators) {
+            for (String member : values) {
+                for (boolean braced : List.of(true, false)) {
+                    for (int level = 0; level <= 2; level++) {
+                        for (String prose : braced ? List.of("", "note: ") : List.of("note ")) {
+                            for (boolean escaped : level == 0 ? List.of(false) : List.of(false, true)) {
+                                String name = names.get(shapes++ % names.size());
+                                String field = "\"" + name + "\"@SEP@:" + member;
+                                String text = atLevel(braced ? "{" + field + "}" : prose + field, level);
+                                String lead = braced ? prose : "";
+                                String spelled = escaped ? escapedAtLevel(separator, level)
+                                        : new String(Character.toChars(separator));
+                                String in = lead + text.replace("@SEP@", spelled);
+                                String out = Redactor.redact(in);
+                                pairs.add(new String[] {in, out});
+                                boolean spaceMasks = !Redactor.redact(lead + text.replace("@SEP@", " ")).contains(value);
+                                if (spaceMasks && out.contains(value)) {
+                                    wrong.add(in);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(199 * 4 * 15, pairs.size());
+        assertTrue(wrong.isEmpty(), () -> wrong.size() + " of " + pairs.size() + " texts keep the value");
+        assertScannerGrid("generic-separator-unicode-grid", pairs);
+    }
+
+    @Test
+    void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
+        // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
+        // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is
+        // masked whole. replay/test/leaks.test.mjs checks the check's verdict on the same shapes at all three entry points.
+        List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey");
+        for (String name : names) {
+            for (int level = 0; level <= 2; level++) {
+                for (String colon : List.of("\\:", "\\\\:")) {
+                    for (String value : List.of("null", "\"" + Redactor.MASK + "\"")) {
+                        assertKept(atLevel("{\"" + name + "\"" + colon + ":" + value + "}", level));
+                    }
+                }
+                for (String space : List.of("\\n", "\\t", "\\r", "\\u0020", "\\\\n")) {
+                    String text = atLevel("{\\\"" + name + "\\\"" + space + ":null}", level);
+                    assertEquals(atLevel(Redactor.MASK, level), Redactor.redact(text), text);
+                }
+            }
+        }
+    }
+
+    /** {@code text} held in a JSON string {@code level} times, each time as {@code {"body":"..."}}, its other characters as they are. */
+    private static String atLevel(String text, int level) {
+        String out = text;
+        for (int i = 0; i < level; i++) {
+            out = "{\"body\":\"" + out.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
+        }
+        return out;
+    }
+
+    /** The code point {@code c} spelled as unicode escapes in a JSON string at {@code level} ({@code 1} or more). */
+    private static String escapedAtLevel(int c, int level) {
+        StringBuilder out = new StringBuilder();
+        for (char unit : Character.toChars(c)) {
+            out.append("\\".repeat(1 << (level - 1))).append(String.format("u%04X", (int) unit));
+        }
+        return out.toString();
+    }
+
+    @Test
     void masksASecretNameWhoseQuoteIsSpelledThroughAnEscapeChainOfAnyDepthAndWritesTheOutputsForTheScanner()
             throws Exception {
         // Review on a7a1eef: {"password\\u005cu0022: then a plain-quoted value was kept whole, because a quote counted only
