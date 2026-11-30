@@ -178,19 +178,20 @@ test('primary page running state has no horizontal overflow at required breakpoi
   await expect(page.locator('#run-status')).toHaveText('Done: no failures.');
 });
 
-test('200% root text size reflows without horizontal overflow and keeps Run reachable', async ({ page }) => {
+// styles.css sizes text in px, so scaling the root font size changes nothing. 200% browser zoom on a
+// 1280x900 window gives a 640x450 CSS viewport, which is what this test sets.
+test('200% browser zoom on a 1280x900 window reflows the failing result and keeps Run and the evidence usable', async ({ page }) => {
   await ready(page);
   await failingRun(page);
-  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
-  try {
-    for (const width of [1280, 375]) {
-      await noOverflowAt(page, width);
-      await page.getByRole('button', { name: 'Run onboarding' }).scrollIntoViewIfNeeded();
-      await expect(page.getByRole('button', { name: 'Run onboarding' })).toBeInViewport();
-    }
-  } finally {
-    await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
-  }
+  await noOverflowAt(page, 640, 450);
+  const evidence = page.locator('#verdict-check summary').first();
+  await evidence.scrollIntoViewIfNeeded();
+  await evidence.click();
+  await expect(page.locator('#verdict-check details[open]').first()).toBeVisible();
+  await noOverflowAt(page, 640, 450);
+  const run = page.getByRole('button', { name: 'Run onboarding' });
+  await run.scrollIntoViewIfNeeded();
+  await expect(run).toBeInViewport();
 });
 
 test('short screens keep the page reflowed, Run reachable and the results heading focused after a run', async ({ page }) => {
