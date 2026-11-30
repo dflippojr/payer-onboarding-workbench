@@ -1939,6 +1939,28 @@ class RedactorTest {
         assertScannerGrid("generic-separator-unicode-grid", pairs);
     }
 
+    @Test
+    void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
+        // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
+        // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is
+        // masked whole. replay/test/leaks.test.mjs checks the check's verdict on the same shapes at all three entry points.
+        List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey");
+        for (String name : names) {
+            for (int level = 0; level <= 2; level++) {
+                for (String colon : List.of("\\:", "\\\\:")) {
+                    for (String value : List.of("null", "\"" + Redactor.MASK + "\"")) {
+                        assertKept(atLevel("{\"" + name + "\"" + colon + ":" + value + "}", level));
+                    }
+                }
+                for (String space : List.of("\\n", "\\t", "\\r", "\\u0020", "\\\\n")) {
+                    String text = atLevel("{\\\"" + name + "\\\"" + space + ":null}", level);
+                    assertEquals(atLevel(Redactor.MASK, level), Redactor.redact(text), text);
+                }
+            }
+        }
+    }
+
     /** {@code text} held in a JSON string {@code level} times, each time as {@code {"body":"..."}}, its other characters as they are. */
     private static String atLevel(String text, int level) {
         String out = text;

@@ -1209,6 +1209,38 @@ for (const [name, [rows, masked]] of Object.entries(GRIDS)) {
   });
 }
 
+/** `text` held in a JSON string `level` times, each time as {"body":"..."}. */
+const heldAt = (text, level) => {
+  let out = text;
+  for (let i = 0; i < level; i++) out = `{"body":"${out.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"}`;
+  return out;
+};
+
+test('agrees with the Redactor on an escaped colon before a field\'s colon, and on escaped whitespace before it, through all three entry points (#368)', () => {
+  // RedactorTest.keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne pins the Redactor's side: it
+  // keeps the first shape with a null or masked value and masks the second whole.
+  const names = ['password', 'client_secret', 'access_token', 'refresh_token', 'id_token', 'api_key', 'private_key',
+    'secret', 'client_assertion', 'assertion', 'apiKey'];
+  const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
+    findJsonLeaks({ responseBody: text })].map(leaks => leaks.length > 0);
+  const wrong = [];
+  for (const name of names) {
+    for (let level = 0; level <= 2; level++) {
+      for (const colon of ['\\:', '\\\\:']) {
+        for (const value of ['null', `"${MASK}"`]) {
+          const kept = heldAt(`{"${name}"${colon}:${value}}`, level);
+          if (entryPoints(kept).some(Boolean)) wrong.push(`flagged: ${kept}`);
+        }
+      }
+      for (const space of ['\\n', '\\t', '\\r', '\\u0020', '\\\\n']) {
+        const masked = heldAt(`{\\"${name}\\"${space}:null}`, level);
+        if (!entryPoints(masked).every(Boolean)) wrong.push(`not flagged: ${masked}`);
+      }
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
 for (const [name, rows] of Object.entries(OUTPUT_GRIDS)) {
   test(`accepts every Redactor output at all three entry points, none holding the value: ${name} (${rows} rows)`, () => {
     // #368: a field whose name is followed by a Unicode format or control separator before its colon, read as a space.
