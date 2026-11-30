@@ -1174,9 +1174,17 @@ const GRIDS = {
  */
 const NOT_CURRENT_OUTPUTS = ['agreement-main-grid'];
 
+/**
+ * Grids of current Redactor outputs judged on their outputs, at all three entry points, with their row counts: each holds
+ * shapes the Redactor must mask as it masks the same shape with a space in one place (RedactorTest checks that).
+ */
+const OUTPUT_GRIDS = {
+  'generic-separator-unicode-grid': 11940,
+};
+
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
-  assert.deepEqual(committed, [...Object.keys(GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
+  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1198,6 +1206,20 @@ for (const [name, [rows, masked]] of Object.entries(GRIDS)) {
     assert.deepEqual([pairs.length, maskedRows], [rows, masked], 'rows, rows the Redactor masks');
     assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${maskedRows} masked rows not flagged`);
     assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of ${pairs.length} outputs flagged`);
+  });
+}
+
+for (const [name, rows] of Object.entries(OUTPUT_GRIDS)) {
+  test(`accepts every Redactor output at all three entry points, none holding the value: ${name} (${rows} rows)`, () => {
+    // #368: a field whose name is followed by a Unicode format or control separator before its colon, read as a space.
+    const pairs = grid(name);
+    const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
+      findJsonLeaks({ responseBody: text })].map(leaks => leaks.length > 0);
+    const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean));
+    const valuesKept = pairs.filter(([, out]) => out.includes('s3p4r4t0r'));
+    assert.equal(pairs.length, rows, 'rows');
+    assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
+    assert.equal(outputsFlagged.length, 0, `${outputsFlagged.length} of ${rows} outputs flagged`);
   });
 }
 
