@@ -204,6 +204,17 @@ public final class Redactor {
     private static final String JSON_SCALAR = "-?+\\d[\\d.eE+-]*+|true\\b|false\\b";
 
     /**
+     * The characters that read as whitespace between a member's name and its colon, as the body of a regex character
+     * class (#368): every character {@link Character#isWhitespace} or {@link Character#isSpaceChar} accepts,
+     * {@code U+0085}, and every Unicode format character. A space is one of them, and each of the others is read as a
+     * space is there.
+     */
+    static final String SEPARATOR_CHARACTERS = "\\s\\p{Z}\\u0085\\p{Cf}\\u001C-\\u001F";
+
+    /** Whitespace between a member's name and its colon: any of {@link #SEPARATOR_CHARACTERS}. */
+    private static final String KEY_SPACE = "[" + SEPARATOR_CHARACTERS + "]*+";
+
+    /**
      * A JSON field and its string or scalar value; group 1 is the name, checked with
      * {@link #isSecretKey(String)}, and group 3 the string's content. A string cut off by the end of
      * the text (a body truncated at the size limit) counts too, also when the cut leaves half an
@@ -212,7 +223,7 @@ public final class Redactor {
      * long values.
      */
     private static final Pattern JSON_FIELD = Pattern.compile(
-            "\"(" + NAME + ")\"(\\s*:\\s*)(?:\"((?:[^\"\\\\]++|\\\\.)*+)(?:\"|\\\\?+(?=\\R|\\z))|"
+            "\"(" + NAME + ")\"(" + KEY_SPACE + ":\\s*)(?:\"((?:[^\"\\\\]++|\\\\.)*+)(?:\"|\\\\?+(?=\\R|\\z))|"
                     + JSON_SCALAR + ")");
 
     /** Any character but a quote or backslash, as a regex. */
@@ -220,6 +231,9 @@ public final class Redactor {
 
     /** Whitespace in JSON embedded in a JSON string, where a line break or tab is escaped. */
     private static final String EMBEDDED_SPACE = "(?:\\s|" + BACKSLASH + "[nrt])*+";
+
+    /** {@link #EMBEDDED_SPACE} between a member's name and its colon, with any of {@link #SEPARATOR_CHARACTERS}. */
+    private static final String EMBEDDED_KEY_SPACE = "(?:[" + SEPARATOR_CHARACTERS + "]|" + BACKSLASH + "[nrt])*+";
 
     /**
      * The same inside JSON that is itself embedded in a JSON string ({@code {\"key\": \"value\"}}),
@@ -231,7 +245,8 @@ public final class Redactor {
      * string may spell the closing quote {@code \\u0022}.
      */
     private static final Pattern EMBEDDED_JSON_FIELD = Pattern.compile(
-            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"(" + EMBEDDED_SPACE + ":" + EMBEDDED_SPACE + ")(?:"
+            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"(" + EMBEDDED_KEY_SPACE + ":" + EMBEDDED_SPACE
+                    + ")(?:"
                     + BACKSLASH + "\"((?:" + PLAIN + "++"
                     + "|" + BACKSLASH.repeat(4) + "|" + BACKSLASH.repeat(3) + "\"|" + BACKSLASH.repeat(2) + PLAIN
                     + "|" + BACKSLASH + "(?!u0022)" + PLAIN + ")*+)(?:" + BACKSLASH + "(?:\"|u0022)|(?:" + BACKSLASH
@@ -239,22 +254,23 @@ public final class Redactor {
                     + JSON_SCALAR + ")");
 
     /** A JSON field whose value is an object or array; group 1 is the name. */
-    private static final Pattern JSON_FIELD_STRUCTURE = Pattern.compile("\"(" + NAME + ")\"\\s*:\\s*(?=[{\\[])");
+    private static final Pattern JSON_FIELD_STRUCTURE = Pattern.compile(
+            "\"(" + NAME + ")\"" + KEY_SPACE + ":\\s*(?=[{\\[])");
 
     /** The same inside JSON embedded in a JSON string. */
     private static final Pattern EMBEDDED_JSON_FIELD_STRUCTURE = Pattern.compile(
-            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + EMBEDDED_SPACE + ":" + EMBEDDED_SPACE
+            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + EMBEDDED_KEY_SPACE + ":" + EMBEDDED_SPACE
                     + "(?=[{\\[])");
 
     /**
      * A JSON member name and its colon; group 1 is the name. Its whitespace may be escaped, as in
-     * {@link #EMBEDDED_SPACE}, so a name in text copied from inside a JSON string reads too.
+     * {@link #EMBEDDED_KEY_SPACE}, so a name in text copied from inside a JSON string reads too.
      */
-    private static final Pattern FIELD_NAME = Pattern.compile("\"(" + NAME + ")\"" + EMBEDDED_SPACE + ":");
+    private static final Pattern FIELD_NAME = Pattern.compile("\"(" + NAME + ")\"" + EMBEDDED_KEY_SPACE + ":");
 
     /** The same inside JSON embedded in a JSON string, as {@link #EMBEDDED_JSON_FIELD} starts; it starts at the backslash. */
     private static final Pattern EMBEDDED_FIELD_NAME = Pattern.compile(
-            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + EMBEDDED_SPACE + ":");
+            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + EMBEDDED_KEY_SPACE + ":");
 
     /** {@link #KTY_NAME} inside JSON embedded in a JSON string; it starts at the backslash. */
     private static final Pattern EMBEDDED_KTY_NAME = Pattern.compile(
