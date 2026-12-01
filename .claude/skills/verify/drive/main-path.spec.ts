@@ -114,6 +114,30 @@ test('running state while a run is in flight @running', async ({ page }, info) =
   await page.unroute('**/api/runs');
 });
 
+test('first load holds the layout while the payer list is held @first-load', async ({ page }, info) => {
+  let arrived!: () => void;
+  const requested = new Promise<void>(resolve => { arrived = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/payers', async route => { arrived(); await held; await route.continue(); });
+  const loaded = ready(page);
+  await requested;
+  const picker = page.locator('#payers');
+  await expect(picker).toHaveAttribute('aria-busy', 'true');
+  await expect(picker.locator('.pick.placeholder')).toHaveCount(3);
+  await expect(picker).toContainText('Loading payers');
+  const runTop = () => page.locator('.actions').evaluate(element => element.getBoundingClientRect().top + window.scrollY);
+  const before = await runTop();
+  await shot(page, info, 'first-load-loading');
+  release();
+  await loaded;
+  await expect(picker).not.toHaveAttribute('aria-busy');
+  await expect(picker.locator('.pick.placeholder')).toHaveCount(0);
+  expect(Math.abs(await runTop() - before), "Run onboarding's row moved when the payer list arrived").toBeLessThan(24);
+  await shot(page, info, 'first-load');
+  await page.unroute('**/api/payers');
+});
+
 test('compare a failing run with a healthy one, then stop comparing @compare', async ({ page }, info) => {
   await choose(page);
   const healthy = await runOnboarding(page);

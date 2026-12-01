@@ -86,13 +86,16 @@ async function api(path, options) {
 
 async function init() {
   renderPendingSteps();
+  // Asked alongside the lists, so the picker renders once with its final cards (#441).
+  const featureCheck = api('api/features').catch(() => null);
   try {
     [payers, samples] = await Promise.all([api('api/payers'), api('api/samples')]);
   } catch (e) {
     $('payers').replaceChildren(h('p', { class: 'muted' }, `Could not load payers: ${e.message}`));
+    $('payers').removeAttribute('aria-busy');
     return;
   }
-  const features = await api('api/features').catch(() => null);
+  const features = await featureCheck;
   customEnabled = !!features && !!features.customEndpoints;
   if (features) renderPayerNotice();
   renderPayers();
@@ -233,6 +236,7 @@ function renderPayers() {
     h('input', { type: 'radio', name: 'payerId', value: CUSTOM, onchange: updateConnectionHints }),
     h('span', {}, h('strong', {}, 'Your own endpoint'),
       h('span', { class: 'meta' }, 'A payer you supply, e.g. a local reference server')))] : []));
+  $('payers').removeAttribute('aria-busy');
 }
 
 function authLabel(type) {

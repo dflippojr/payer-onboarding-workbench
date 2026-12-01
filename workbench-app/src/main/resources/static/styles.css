@@ -72,6 +72,18 @@ h2 { font: 22px var(--serif); margin: 0 0 8px; }
   border-radius: 6px; padding: 8px 12px; font-size: 13px; line-height: 1.45;
 }
 .banner .icon { color: var(--warn); margin-top: 1px; }
+.banner-stack { display: grid; min-width: 0; }
+.banner-stack > * { grid-area: 1 / 1; }
+.banner-reserve { visibility: hidden; }
+/* Keep these in step with the template#synthetic-notice text and renderPayerNotice's custom-endpoint wording in
+   app.js; first-load.spec.ts checks the banner does not grow when either is shown (#441). */
+.banner-reserve::before { font-weight: bolder; }
+.banner-reserve.synthetic::before { content: "Synthetic payers only; passing here does not prove real-payer interoperability."; }
+.banner-reserve.synthetic::after { content: " All three synthetic payers run inside this app with generated credentials; no real payer, patient or PHI is involved."; }
+.banner-reserve.custom { display: none; }
+:root[data-custom-endpoints="true"] .banner-reserve.custom { display: inline; }
+.banner-reserve.custom::before { content: "Passing here does not by itself establish interoperability."; }
+.banner-reserve.custom::after { content: " The three synthetic payers run inside this app with generated credentials. A run against your own endpoint uses synthetic requests, and its report includes that endpoint's responses with credentials redacted."; }
 
 /* Workspace: setup in a 380 px column beside the results on desktop, stacked below that. */
 .cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
@@ -102,6 +114,21 @@ fieldset.sec > legend { float: left; width: 100%; margin: 4px 0 0; }
 .pick .meta { display: block; font-size: 13px; color: var(--muted); }
 .pick:has(input:checked) { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); }
 .pick:has(input:focus-visible) { outline: 3px solid var(--focus); outline-offset: 2px; }
+/* Loading placeholders (#441): same box as a payer card, so the list arriving does not move the page. */
+.pick.placeholder { margin: 0; cursor: default; color: var(--muted); }
+.pick.placeholder .radio-slot { width: 18px; height: 18px; margin: 3px 0 0; flex: none; }
+.picker-frame { display: grid; }
+.picker-frame > * { grid-area: 1 / 1; min-width: 0; }
+.picker-reserve { visibility: hidden; }
+.picker-reserve .custom-slot { display: none; }
+:root[data-custom-endpoints="true"] .picker-reserve .custom-slot { display: flex; }
+/* Below about 340 px the synthetic payers' names and auth lines wrap, so their cards are 83 to 105 px tall. */
+@media (max-width: 339px) { .pick.placeholder { min-height: 94px; } }
+/* While samples load the note is empty. It holds the lines the default sample's description (the first in the
+   catalog, order-sign-hospital-bed) takes at each layout width, so filling it does not push Run down (#441). */
+#sample-note:empty { min-height: 5lh; }
+@media (min-width: 600px) and (max-width: 959px) { #sample-note:empty { min-height: 3lh; } }
+@media (max-width: 399px) { #sample-note:empty { min-height: 6lh; } }
 .request { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 10px; }
 
 .row { display: flex; flex-wrap: wrap; gap: 12px; }
