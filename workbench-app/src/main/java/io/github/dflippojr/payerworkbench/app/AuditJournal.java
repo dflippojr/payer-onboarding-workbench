@@ -434,7 +434,7 @@ final class AuditJournal implements AuditSink, AutoCloseable {
             rotate();
         }
         if (channel == null) {
-            activeId = String.format("audit-%06d", nextSeq++);
+            activeId = String.format(Locale.ROOT, "audit-%06d", nextSeq++);
             channel = FileChannel.open(dir.resolve(activeId + ".jsonl"), StandardOpenOption.CREATE_NEW,
                     StandardOpenOption.WRITE);
             activeBytes = 0;
