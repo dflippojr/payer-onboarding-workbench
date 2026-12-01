@@ -3,10 +3,11 @@ import { test, expect, ready } from './fixtures';
 type Shift = { value: number; sources: string[] };
 
 // #441: on a slow first load the payer list arrived late and pushed the rest of the setup form and the results
-// down (CLS 0.28 on Pixel 7). Pixel 7 (412x839) is where the issue measured it; 1440x900 is the desktop size.
+// down (CLS 0.28 on Pixel 7). Pixel 7 (412x839) is where the issue measured it; 320, 768 and 1440 are the narrowest,
+// the wide single-column and the two-column layouts.
 // Every engine checks that the controls below the picker stay put; Chromium, the only engine that reports
 // layout-shift entries, also sums them.
-for (const viewport of [{ width: 412, height: 839 }, { width: 1440, height: 900 }]) {
+for (const viewport of [{ width: 320, height: 640 }, { width: 412, height: 839 }, { width: 768, height: 1024 }, { width: 1440, height: 900 }]) {
   test(`first load at ${viewport.width}x${viewport.height} keeps the layout still while the payer list is held`, async ({ page, browserName }) => {
     await page.setViewportSize(viewport);
     await page.addInitScript(() => {
@@ -49,9 +50,8 @@ for (const viewport of [{ width: 412, height: 839 }, { width: 1440, height: 900 
     await page.waitForTimeout(800);
     const after = await tops();
 
-    // The one place the loaded cards may still differ from the placeholders is a meta line that wraps (one
-    // 13 px line, about 20 px). Before the fix these controls moved by about 57 px at 412 px wide even with
-    // placeholder cards, because the banner grew when its wording changed.
+    // The loaded cards and note may still differ from their reserves by one wrapped 13 px line (about 20 px).
+    // On main these controls moved about 117 px at 1440 px wide and more at phone widths.
     for (const selector of Object.keys(before)) {
       expect(Math.abs(after[selector] - before[selector]), `${selector} moved from ${before[selector]} to ${after[selector]}`)
         .toBeLessThan(24);

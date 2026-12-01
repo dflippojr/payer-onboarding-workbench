@@ -108,6 +108,13 @@ fieldset.sec > legend { float: left; width: 100%; margin: 4px 0 0; }
 /* Loading placeholders (#441): same box as a payer card, so the list arriving does not move the page. */
 .pick.placeholder { margin: 0; cursor: default; color: var(--muted); }
 .pick.placeholder .radio-slot { width: 18px; height: 18px; margin: 3px 0 0; flex: none; }
+/* Below about 340 px the synthetic payers' names and auth lines wrap, so their cards are 83 to 105 px tall. */
+@media (max-width: 339px) { .pick.placeholder { min-height: 94px; } }
+/* While samples load the note is empty. It holds the lines the default sample's description (the first in the
+   catalog, order-sign-hospital-bed) takes at each layout width, so filling it does not push Run down (#441). */
+#sample-note:empty { min-height: 5lh; }
+@media (min-width: 600px) and (max-width: 959px) { #sample-note:empty { min-height: 3lh; } }
+@media (max-width: 399px) { #sample-note:empty { min-height: 6lh; } }
 .request { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 10px; }
 
 .row { display: flex; flex-wrap: wrap; gap: 12px; }
