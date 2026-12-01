@@ -17,12 +17,14 @@ type State = {
   payers?: (route: Route) => Promise<void>;
   samples?: (route: Route) => Promise<void>;
   features?: (route: Route) => Promise<void>;
+  /** Serve the page as a server with workbench.custom-endpoints.enabled=true does (IndexPageController). */
+  customPage?: boolean;
   loaded: boolean;
   errors?: RegExp[];
 };
 const states: State[] = [
   { name: 'three payers', loaded: true },
-  { name: 'custom endpoints on', features: route => route.fulfill({ json: { customEndpoints: true } }), loaded: true },
+  { name: 'custom endpoints on', features: route => route.fulfill({ json: { customEndpoints: true } }), customPage: true, loaded: true },
   { name: 'one payer', payers: async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: (await response.json()).slice(0, 1) });
@@ -74,8 +76,14 @@ for (const state of states) {
           await Promise.all([gate, new Promise(resolve => setTimeout(resolve, 500))]);
           await (state.payers ? state.payers(route) : route.continue());
         });
-        if (state.samples) await page.route('**/api/samples', state.samples);
+        if (state.samples) await page.route('**/api/samples', async route => { await gate; await state.samples!(route); });
         if (state.features) await page.route('**/api/features', state.features);
+        if (state.customPage) await page.route(url => url.pathname === '/', async route => {
+          const response = await route.fetch();
+          const body = (await response.text()).replace('data-custom-endpoints="false"', 'data-custom-endpoints="true"');
+          expect(body).toContain('data-custom-endpoints="true"');
+          await route.fulfill({ response, body });
+        });
 
         await page.goto('/');
         await held;

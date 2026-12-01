@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-custom-endpoints="false">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -19,27 +19,42 @@
     </div>
     <p class="banner" role="note">
       <svg class="icon" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 2.5l8 14.5H2z"/><path d="M10 8v4M10 14.5v.5"/></svg>
-      <!-- #441: the hidden synthetic notice shares a grid cell with the shown text, so the banner already has the
-           height that notice needs when the server's answer swaps it in. renderPayerNotice copies it from here, and
-           init removes it once /api/features has answered or failed. -->
+      <!-- #441: the banner's height must not depend on which wording the server's answer selects. A reserve lays
+           out the longest wording this server can select through CSS generated content (styles.css), in the same
+           grid cell as the shown text: the synthetic notice, or the custom-endpoint wording when IndexPageController
+           marks custom endpoints on. Generated content is not in the DOM's text, so the
+           page holds no copy of a claim it is not making (#298). -->
       <span class="banner-stack">
         <span id="banner-text"><strong>Passing here does not by itself establish interoperability.</strong>
         Every run sends synthetic requests.</span>
-        <span id="synthetic-notice" class="banner-reserve" aria-hidden="true"><strong>Synthetic payers only; passing here does not prove real-payer interoperability.</strong>
-        All three synthetic payers run inside this app with generated credentials; no real payer, patient or PHI is involved.</span>
+        <span class="banner-reserve synthetic" aria-hidden="true"></span>
+        <span class="banner-reserve custom" aria-hidden="true"></span>
       </span>
     </p>
+    <template id="synthetic-notice"><strong>Synthetic payers only; passing here does not prove real-payer interoperability.</strong>
+      All three synthetic payers run inside this app with generated credentials; no real payer, patient or PHI is involved.</template>
   </header>
 
   <main class="cols">
     <form id="run-form" class="setup panel" aria-label="Run setup" novalidate>
       <fieldset class="sec">
         <legend>1 · Payer</legend>
-        <!-- #441: three placeholder cards with the real cards' box hold the picker's height while the list loads. -->
-        <div id="payers" class="picker" role="radiogroup" aria-label="Payer" aria-busy="true">
-          <p class="pick placeholder"><span class="radio-slot"></span><span><strong>Loading payers…</strong><span class="meta">&nbsp;</span></span></p>
-          <p class="pick placeholder" aria-hidden="true"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
-          <p class="pick placeholder" aria-hidden="true"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
+        <!-- #441: the picker's footprint must not depend on what the payer list answers. The hidden reserve holds
+             a box for each card this server can show (the three synthetic payers, plus the custom-endpoint card
+             when IndexPageController marks them on) in the same grid cell as the radiogroup, so the cards, fewer cards,
+             none or an error all sit in the same space. -->
+        <div class="picker-frame">
+          <div class="picker picker-reserve" aria-hidden="true">
+            <p class="pick placeholder"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
+            <p class="pick placeholder"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
+            <p class="pick placeholder"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;<br>&nbsp;</span></span></p>
+            <p class="pick placeholder custom-slot"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;<br>&nbsp;</span></span></p>
+          </div>
+          <div id="payers" class="picker" role="radiogroup" aria-label="Payer" aria-busy="true">
+            <p class="pick placeholder"><span class="radio-slot"></span><span><strong>Loading payers…</strong><span class="meta">&nbsp;</span></span></p>
+            <p class="pick placeholder" aria-hidden="true"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
+            <p class="pick placeholder" aria-hidden="true"><span class="radio-slot"></span><span><strong>&nbsp;</strong><span class="meta">&nbsp;</span></span></p>
+          </div>
         </div>
       </fieldset>
 
