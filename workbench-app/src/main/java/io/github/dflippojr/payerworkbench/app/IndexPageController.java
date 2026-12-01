@@ -21,6 +21,8 @@ import java.nio.charset.StandardCharsets;
 class IndexPageController {
 
     static final String MARKER = "data-custom-endpoints=\"false\"";
+    /** The page is a few tens of kilobytes; anything near this bound is a packaging mistake. */
+    static final int MAX_PAGE_BYTES = 1 << 20;
 
     private final String page;
 
@@ -44,7 +46,11 @@ class IndexPageController {
 
     private static String read() {
         try (InputStream in = new ClassPathResource("static/index.html").getInputStream()) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            byte[] bytes = in.readNBytes(MAX_PAGE_BYTES + 1);
+            if (bytes.length > MAX_PAGE_BYTES) {
+                throw new IllegalStateException("static/index.html is larger than " + MAX_PAGE_BYTES + " bytes");
+            }
+            return new String(bytes, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new UncheckedIOException("static/index.html is missing from the classpath", e);
         }
