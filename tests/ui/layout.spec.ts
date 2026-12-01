@@ -1,4 +1,15 @@
 import { test, expect, ready, runOnboarding, openDrawer } from './fixtures';
+import type { Page } from '@playwright/test';
+
+/** The breakpoints every state of / is checked at (#437). */
+const widths = [320, 375, 768, 1440];
+async function noOverflowAt(page: Page, width: number, height = 900) {
+  await page.setViewportSize({ width, height });
+  await page.evaluate(() => document.fonts.ready);
+  await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    { message: `horizontal overflow at ${width}x${height}` }).toBe(true);
+}
 
 for (const state of ['initial', 'results']) {
   test('primary page ' + state + ' has no horizontal overflow at required breakpoints', async ({ page }) => {
@@ -8,12 +19,7 @@ for (const state of ['initial', 'results']) {
       await runOnboarding(page);
       await page.getByText('Step details', { exact: true }).first().click();
     }
-    for (const width of [320, 375, 768, 1440]) {
-      await page.setViewportSize({ width, height: 900 });
-      await page.evaluate(() => document.fonts.ready);
-      await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
-      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    }
+    for (const width of widths) await noOverflowAt(page, width);
   });
 }
 
@@ -111,5 +117,89 @@ test('a drawer keeps its name on one line when the fault that is on has a long n
     const [height, fontSize] = await name.evaluate(element => [element.getBoundingClientRect().height, parseFloat(getComputedStyle(element).fontSize)]);
     expect(height, `Payer faults on one line at ${width}`).toBeLessThan(fontSize * 2);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  }
+});
+
+// Second UI pass (#437): the failing, comparison and running states of / had no breakpoint test.
+// These assert page-level reflow only. The Checks that changed table scrolls inside its own container
+// at 320 px; its readability at phone widths is tracked in #439.
+async function failingRun(page: Page) {
+  await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+  await openDrawer(page, 'Payer faults');
+  await page.getByRole('checkbox', { name: 'Discovery is down' }).check();
+  const failed = await runOnboarding(page);
+  await expect(page.locator('#verdict-word')).toHaveText('Fail · broke at Discovery');
+  return failed;
+}
+
+test('primary page failing state has no horizontal overflow at required breakpoints', async ({ page }) => {
+  await ready(page);
+  await failingRun(page);
+  await page.locator('#verdict-check summary').first().click();
+  await page.getByText('Step details', { exact: true }).first().click();
+  for (const width of widths) await noOverflowAt(page, width);
+});
+
+test('primary page comparison state has no horizontal overflow at required breakpoints', async ({ page }) => {
+  await ready(page);
+  await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+  const healthy = await runOnboarding(page);
+  await failingRun(page);
+  await page.getByLabel('Compare with').selectOption(healthy.runId);
+  await expect(page.locator('#comparison')).toBeVisible();
+  await expect(page.locator('#comparison')).toContainText('Newly failing');
+  const oneSided = page.locator('#comparison details summary').first();
+  if (await oneSided.count()) await oneSided.click();
+  for (const width of widths) await noOverflowAt(page, width);
+});
+
+test('primary page running state has no horizontal overflow at required breakpoints', async ({ page }) => {
+  await ready(page);
+  await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+  await runOnboarding(page);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/runs', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await held;
+    await route.continue();
+  });
+  const response = page.waitForResponse(r => r.url().endsWith('/api/runs') && r.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Run onboarding' }).click();
+  await expect(page.locator('#running-steps')).toBeVisible();
+  try {
+    for (const width of widths) await noOverflowAt(page, width);
+  } finally { release(); }
+  await response;
+  await page.unroute('**/api/runs');
+  await expect(page.locator('#run-status')).toHaveText('Done: no failures.');
+});
+
+// styles.css sizes text in px, so scaling the root font size changes nothing. 200% browser zoom on a
+// 1280x900 window gives a 640x450 CSS viewport, which is what this test sets.
+test('200% browser zoom on a 1280x900 window reflows the failing result and keeps Run and the evidence usable', async ({ page }) => {
+  await ready(page);
+  await failingRun(page);
+  await noOverflowAt(page, 640, 450);
+  const evidence = page.locator('#verdict-check summary').first();
+  await evidence.scrollIntoViewIfNeeded();
+  await evidence.click();
+  await expect(page.locator('#verdict-check details[open]').first()).toBeVisible();
+  await noOverflowAt(page, 640, 450);
+  const run = page.getByRole('button', { name: 'Run onboarding' });
+  await run.scrollIntoViewIfNeeded();
+  await expect(run).toBeInViewport();
+});
+
+test('short screens keep the page reflowed, Run reachable and the results heading focused after a run', async ({ page }) => {
+  await ready(page);
+  for (const [width, height] of [[1280, 600], [1024, 500], [667, 375]]) {
+    await noOverflowAt(page, width, height);
+    const run = page.getByRole('button', { name: 'Run onboarding' });
+    await run.scrollIntoViewIfNeeded();
+    await expect(run).toBeInViewport();
+    await runOnboarding(page);
+    await expect(page.locator('#results-heading')).toBeFocused();
+    await expect(page.locator('#results-heading')).toBeInViewport();
   }
 });
