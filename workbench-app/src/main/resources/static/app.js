@@ -90,11 +90,16 @@ async function init() {
     [payers, samples] = await Promise.all([api('api/payers'), api('api/samples')]);
   } catch (e) {
     $('payers').replaceChildren(h('p', { class: 'muted' }, `Could not load payers: ${e.message}`));
+    $('payers').removeAttribute('aria-busy');
+    $('synthetic-notice').remove();
     return;
   }
   const features = await api('api/features').catch(() => null);
   customEnabled = !!features && !!features.customEndpoints;
   if (features) renderPayerNotice();
+  // The hidden notice only held the banner's height (#441). Once the server has answered, or failed to, the page
+  // keeps no copy of a synthetic-only claim it is not making (#298).
+  $('synthetic-notice').remove();
   renderPayers();
   renderSamples();
   renderFaults(payers[0] ? payers[0].faults : Object.keys(FAULTS));
@@ -233,6 +238,7 @@ function renderPayers() {
     h('input', { type: 'radio', name: 'payerId', value: CUSTOM, onchange: updateConnectionHints }),
     h('span', {}, h('strong', {}, 'Your own endpoint'),
       h('span', { class: 'meta' }, 'A payer you supply, e.g. a local reference server')))] : []));
+  $('payers').removeAttribute('aria-busy');
 }
 
 function authLabel(type) {
@@ -296,7 +302,8 @@ function renderPayerNotice() {
       + 'uses synthetic requests, and its report includes that endpoint\'s responses with credentials redacted.');
     return;
   }
-  const notice = $('synthetic-notice').content.cloneNode(true);
+  const notice = document.createDocumentFragment();
+  notice.append(...[...$('synthetic-notice').childNodes].map(node => node.cloneNode(true)));
   $('footer-note').textContent = notice.querySelector('strong').textContent;
   $('banner-text').replaceChildren(notice);
 }
