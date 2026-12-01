@@ -51,7 +51,7 @@ for (const viewport of [{ width: 320, height: 640 }, { width: 412, height: 839 }
     const after = await tops();
 
     // The loaded cards and note may still differ from their reserves by one wrapped 13 px line (about 20 px).
-    // On main these controls moved about 117 px at 1440 px wide and more at phone widths.
+    // On main (f1ff8eb) Run onboarding's row moved 262 to 461 px, depending on the width.
     for (const selector of Object.keys(before)) {
       expect(Math.abs(after[selector] - before[selector]), `${selector} moved from ${before[selector]} to ${after[selector]}`)
         .toBeLessThan(24);
