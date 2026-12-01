@@ -256,7 +256,11 @@ test('drawer states wrap only between words at 320 and 340 px, closed and with a
       await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
       for (const state of states) {
         expect(await splitWords(state), `${await state.getAttribute('id')} words split at ${width} (${setup})`).toEqual([]);
-        await expect(state).toBeInViewport({ ratio: 1 });
+        const inside = await state.evaluate(element => {
+          const [box, summary] = [element.getBoundingClientRect(), element.closest('summary')!.getBoundingClientRect()];
+          return box.width > 0 && box.left >= summary.left && box.right <= summary.right;
+        });
+        expect(inside, `${await state.getAttribute('id')} inside its summary at ${width}`).toBe(true);
       }
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     }
