@@ -1,5 +1,5 @@
 import { test, expect, ready, runOnboarding, openDrawer } from './fixtures';
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 
 /** The breakpoints every state of / is checked at (#437). */
 const widths = [320, 375, 768, 1440];
@@ -9,6 +9,29 @@ async function noOverflowAt(page: Page, width: number, height = 900) {
   await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     { message: `horizontal overflow at ${width}x${height}` }).toBe(true);
+}
+
+/** Space in px between the bottom of one box and the top of the next one below it. */
+async function verticalGap(upper: Locator, lower: Locator) {
+  const [a, b] = [await upper.boundingBox(), await lower.boundingBox()];
+  return b!.y - (a!.y + a!.height);
+}
+
+/** The words of an element's text that the browser broke across lines (a word's Range has more than one rect). */
+async function splitWords(element: Locator) {
+  return element.evaluate(root => {
+    const split: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      for (const match of node.textContent!.matchAll(/\S+/g)) {
+        const range = document.createRange();
+        range.setStart(node, match.index!);
+        range.setEnd(node, match.index! + match[0].length);
+        if (range.getClientRects().length > 1) split.push(match[0]);
+      }
+    }
+    return split;
+  });
 }
 
 for (const state of ['initial', 'results']) {
@@ -73,6 +96,15 @@ test('editable fields and complete touch targets stay usable through phone reflo
     expect(measurements.gaps.length).toBeGreaterThan(0);
     for (const gap of measurements.gaps) expect(gap).toBeGreaterThanOrEqual(8);
     expect(measurements.focusOutline).not.toBe('none');
+    // #440: a low tap on Run must not land on Reset.
+    expect(await verticalGap(page.locator('#run-button'), page.locator('#reset-button')), `Run to Reset at ${viewport.width}`)
+      .toBeGreaterThanOrEqual(8);
+    // #443: the request disclosure and Step details are separate targets.
+    const discovery = page.locator('#steps > li').filter({ has: page.locator('details.exchange') })
+      .filter({ has: page.getByText('Step details', { exact: true }) }).first();
+    expect(await verticalGap(discovery.locator('details.exchange > summary').last(),
+      discovery.locator('details.quiet > summary', { hasText: 'Step details' })), `request to Step details at ${viewport.width}`)
+      .toBeGreaterThanOrEqual(8);
     await page.getByRole('button', { name: 'Reset faults and settings' }).scrollIntoViewIfNeeded();
     await expect(page.getByRole('button', { name: 'Reset faults and settings' })).toBeInViewport();
     if (viewport.width === 375) {
@@ -121,8 +153,7 @@ test('a drawer keeps its name on one line when the fault that is on has a long n
 });
 
 // Second UI pass (#437): the failing, comparison and running states of / had no breakpoint test.
-// These assert page-level reflow only. The Checks that changed table scrolls inside its own container
-// at 320 px; its readability at phone widths is tracked in #439.
+// These assert page-level reflow; the Checks that changed table's own reflow is checked below (#439).
 async function failingRun(page: Page) {
   await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
   await openDrawer(page, 'Payer faults');
@@ -201,5 +232,66 @@ test('short screens keep the page reflowed, Run reachable and the results headin
     await runOnboarding(page);
     await expect(page.locator('#results-heading')).toBeFocused();
     await expect(page.locator('#results-heading')).toBeInViewport();
+  }
+});
+
+// #438: below 360 px the drawer state shrank beside the drawer name and broke inside words.
+test('drawer states wrap only between words at 320 and 340 px, closed and with an override set', async ({ page }) => {
+  await ready(page);
+  const states = [page.locator('#overrides-state'), page.locator('#faults-state')];
+  for (const setup of ['stored', 'one override and one fault']) {
+    if (setup !== 'stored') {
+      await openDrawer(page, 'Connection overrides');
+      await page.locator('#clientId').fill('synthetic-wrap');
+      await page.locator('#overrides-drawer > summary').click();
+      await openDrawer(page, 'Payer faults');
+      await page.getByRole('checkbox', { name: 'Discovery is down' }).check();
+      await page.locator('#faults-drawer > summary').click();
+      await expect(page.locator('#overrides-state')).toHaveText('1 changed: Client id');
+      await expect(page.locator('#faults-state')).toHaveText('1 on: Discovery is down');
+    }
+    await expect(page.locator('details.drawer[open]')).toHaveCount(0);
+    for (const width of [320, 340]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
+      for (const state of states) {
+        expect(await splitWords(state), `${await state.getAttribute('id')} words split at ${width} (${setup})`).toEqual([]);
+        const inside = await state.evaluate(element => {
+          const [box, summary] = [element.getBoundingClientRect(), element.closest('summary')!.getBoundingClientRect()];
+          return box.width > 0 && box.left >= summary.left && box.right <= summary.right;
+        });
+        expect(inside, `${await state.getAttribute('id')} inside its summary at ${width}`).toBe(true);
+      }
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    }
+  }
+});
+
+// #439: the Checks that changed table split check names mid-word at 375 px and hid Change at 320 px.
+test('checks that changed stay readable at 320 and 375 px, with Change visible without scrolling', async ({ page }) => {
+  await ready(page);
+  await page.getByLabel('Sample request').selectOption('order-sign-hospital-bed');
+  const healthy = await runOnboarding(page);
+  await failingRun(page);
+  await page.getByLabel('Compare with').selectOption(healthy.runId);
+  const table = page.locator('#comparison .blk').filter({ has: page.getByRole('heading', { name: 'Checks that changed' }) });
+  await expect(table.locator('tbody tr').first()).toContainText('discovery.reachable');
+  for (const width of [320, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
+    for (const cell of await table.locator('tbody tr > td:first-child').all()) {
+      expect(await splitWords(cell), `check words split at ${width}`).toEqual([]);
+    }
+    const fit = await table.locator('tbody tr').first().evaluate(row => {
+      const container = row.closest('.scroll')!;
+      const change = row.lastElementChild!.getBoundingClientRect();
+      const box = container.getBoundingClientRect();
+      return { right: change.right, containerRight: box.right, scrolls: container.scrollWidth > container.clientWidth, width: change.width };
+    });
+    expect(fit.scrolls, `Checks that changed scrolls at ${width}`).toBe(false);
+    expect(fit.width).toBeGreaterThan(0);
+    expect(fit.right, `Change cell inside the table at ${width}`).toBeLessThanOrEqual(fit.containerRight);
+    await expect(table.locator('tbody tr').first().locator('td').last()).toContainText(/newly failing/i);
+    await expect(table.locator('tbody tr').first().locator('td').last()).toBeVisible();
   }
 });
