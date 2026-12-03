@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.github.dflippojr.payerworkbench.core.AuditEvent;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -13,6 +14,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -64,20 +66,58 @@ class AuditJournalReaderTest {
         assertEquals(0, manifest(dir).path("segments").size());
     }
 
+    @Test
+    void aJournalWrittenAcrossARestartUnderANonLatinFormatLocaleIsReadInFull() throws Exception {
+        assertNotEquals("1", String.format(Locale.forLanguageTag("ar-EG"), "%d", 1),
+                "precondition: ar-EG must localize digits, or this proves nothing");
+        Path dir = tmp.resolve("journal");
+        runWriter(dir, true, "ar-EG");
+        runWriter(dir, true, "ar-EG");
+
+        try (var files = Files.list(dir)) {
+            assertEquals(List.of(AuditJournal.WRITER_LOCK, "audit-000001.jsonl", "audit-000002.jsonl", AuditJournal.MANIFEST),
+                    files.map(p -> p.getFileName().toString()).sorted().toList());
+        }
+        assertEquals(List.of(MAPPER.valueToTree(EVENT), MAPPER.valueToTree(EVENT)), lines(reader(dir).stdout()));
+        List<JsonNode> verdicts = lines(reader(dir, "--verify").stdout());
+        assertEquals(List.of("audit-000001", "audit-000002"),
+                verdicts.stream().map(v -> v.path("segment").asText()).toList(), "the reader lists every segment");
+        assertEquals("ok", verdicts.get(0).path("status").asText());
+        assertEquals("unsealed", verdicts.get(1).path("status").asText());
+    }
+
+    private static List<JsonNode> lines(String text) throws IOException {
+        List<JsonNode> out = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            if (!line.isBlank()) {
+                out.add(MAPPER.readTree(line));
+            }
+        }
+        return out;
+    }
+
     private Path writeFreshJournal(boolean append) throws Exception {
         Path dir = tmp.resolve("journal");
-        String java = Path.of(System.getProperty("java.home"), "bin",
-                System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
         // A separate writer exits before review, releasing the active channel without reopening or sealing it.
-        command(List.of(java, "-cp", System.getProperty("surefire.test.class.path",
-                System.getProperty("java.class.path")), Writer.class.getName(), dir.toString(),
-                Boolean.toString(append)));
+        runWriter(dir, append, null);
         JsonNode manifest = manifest(dir);
         assertEquals(1, manifest.path("version").asInt());
         assertEquals(LABEL, manifest.path("operatorLabel").asText());
         assertTrue(manifest.path("segments").isArray());
         assertEquals(0, manifest.path("segments").size());
         return dir;
+    }
+
+    private void runWriter(Path dir, boolean append, String formatLocale) throws Exception {
+        String java = Path.of(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
+        List<String> args = new ArrayList<>(List.of(java, "-cp", System.getProperty("surefire.test.class.path",
+                System.getProperty("java.class.path")), Writer.class.getName(), dir.toString(),
+                Boolean.toString(append)));
+        if (formatLocale != null) {
+            args.add(formatLocale);
+        }
+        command(args);
     }
 
     private JsonNode manifest(Path dir) throws Exception {
@@ -118,6 +158,9 @@ class AuditJournalReaderTest {
         private Writer() { }
 
         public static void main(String[] args) throws Exception {
+            if (args.length > 2) {
+                Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(args[2]));
+            }
             try (AuditJournal journal = AuditJournal.open(args[0],
                     new AuditJournal.Policy(Duration.ofDays(30), 10L * 1024 * 1024, 100L * 1024 * 1024),
                     LABEL, Clock.fixed(NOW, ZoneOffset.UTC), MAPPER)) {

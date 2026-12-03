@@ -72,6 +72,18 @@ h2 { font: 22px var(--serif); margin: 0 0 8px; }
   border-radius: 6px; padding: 8px 12px; font-size: 13px; line-height: 1.45;
 }
 .banner .icon { color: var(--warn); margin-top: 1px; }
+.banner-stack { display: grid; min-width: 0; }
+.banner-stack > * { grid-area: 1 / 1; }
+.banner-reserve { visibility: hidden; }
+/* Keep these in step with the template#synthetic-notice text and renderPayerNotice's custom-endpoint wording in
+   app.js; first-load.spec.ts checks the banner does not grow when either is shown (#441). */
+.banner-reserve::before { font-weight: bolder; }
+.banner-reserve.synthetic::before { content: "Synthetic payers only; passing here does not prove real-payer interoperability."; }
+.banner-reserve.synthetic::after { content: " All three synthetic payers run inside this app with generated credentials; no real payer, patient or PHI is involved."; }
+.banner-reserve.custom { display: none; }
+:root[data-custom-endpoints="true"] .banner-reserve.custom { display: inline; }
+.banner-reserve.custom::before { content: "Passing here does not by itself establish interoperability."; }
+.banner-reserve.custom::after { content: " The three synthetic payers run inside this app with generated credentials. A run against your own endpoint uses synthetic requests, and its report includes that endpoint's responses with credentials redacted."; }
 
 /* Workspace: setup in a 380 px column beside the results on desktop, stacked below that. */
 .cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
@@ -102,6 +114,21 @@ fieldset.sec > legend { float: left; width: 100%; margin: 4px 0 0; }
 .pick .meta { display: block; font-size: 13px; color: var(--muted); }
 .pick:has(input:checked) { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); }
 .pick:has(input:focus-visible) { outline: 3px solid var(--focus); outline-offset: 2px; }
+/* Loading placeholders (#441): same box as a payer card, so the list arriving does not move the page. */
+.pick.placeholder { margin: 0; cursor: default; color: var(--muted); }
+.pick.placeholder .radio-slot { width: 18px; height: 18px; margin: 3px 0 0; flex: none; }
+.picker-frame { display: grid; }
+.picker-frame > * { grid-area: 1 / 1; min-width: 0; }
+.picker-reserve { visibility: hidden; }
+.picker-reserve .custom-slot { display: none; }
+:root[data-custom-endpoints="true"] .picker-reserve .custom-slot { display: flex; }
+/* Below about 340 px the synthetic payers' names and auth lines wrap, so their cards are 83 to 105 px tall. */
+@media (max-width: 339px) { .pick.placeholder { min-height: 94px; } }
+/* While samples load the note is empty. It holds the lines the default sample's description (the first in the
+   catalog, order-sign-hospital-bed) takes at each layout width, so filling it does not push Run down (#441). */
+#sample-note:empty { min-height: 5lh; }
+@media (min-width: 600px) and (max-width: 959px) { #sample-note:empty { min-height: 3lh; } }
+@media (max-width: 399px) { #sample-note:empty { min-height: 6lh; } }
 .request { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 10px; }
 
 .row { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -121,18 +148,23 @@ input:disabled { opacity: .55; }
 /* Drawers: native details whose summary says what is on while closed. */
 details.drawer { margin: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
 details.drawer > summary {
-  display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px;
-  list-style: none; font-size: 14px; font-weight: 600;
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; min-height: 48px;
+  padding: 6px 36px 6px 12px; list-style: none; font-size: 14px; font-weight: 600;
 }
 details.drawer > summary::-webkit-details-marker { display: none; }
+/* The chevron sits outside the flex row, so a state that drops below the name does not take it along. */
 details.drawer > summary::after {
-  content: ""; flex: none; width: 8px; height: 8px; margin: 0 4px 4px 0;
+  content: ""; position: absolute; right: 16px; top: calc(50% - 6px); width: 8px; height: 8px;
   border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
-details.drawer[open] > summary::after { transform: rotate(-135deg); margin: 4px 4px 0 0; }
-/* A long state ("1 on: Payer expects another audience") wraps; the drawer's name stays on one line. */
+details.drawer[open] > summary::after { transform: rotate(-135deg); top: calc(50% - 2px); }
+/* The drawer's name stays on one line. The state wraps between words beside it while a few words fit
+   there, and drops below the name when they do not (320 px), so no word breaks (#438). */
 details.drawer > summary > span:first-child { flex: none; white-space: nowrap; }
-.drawer-state { margin-left: auto; text-align: right; font-size: 13px; font-weight: 400; color: var(--muted); }
+.drawer-state {
+  flex: 1 1 7em; margin-left: auto; text-align: right; overflow-wrap: break-word;
+  font-size: 13px; font-weight: 400; color: var(--muted);
+}
 .drawer-state.on { color: var(--bad); font-weight: 600; }
 details.drawer > .drawer-body { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 
@@ -144,7 +176,7 @@ details.drawer > .drawer-body { display: flex; flex-direction: column; gap: 10px
 .check .small { display: block; }
 
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
-.setup .actions { flex-direction: column; align-items: stretch; gap: 6px; padding-top: 16px; }
+.setup .actions { flex-direction: column; align-items: stretch; gap: 8px; padding-top: 16px; }
 .setup .actions .button { width: 100%; min-height: 48px; }
 .setup .actions .link { align-self: flex-start; }
 #run-status:empty { display: none; }
@@ -198,6 +230,7 @@ a.button { display: inline-flex; align-items: center; gap: 6px; text-decoration:
 .tbl tr:last-child td { border-bottom: 0; }
 .tbl .check-id { display: block; }
 .tbl .dir { overflow-wrap: normal; }
+.tbl .check-id { overflow-wrap: break-word; }
 .one-sided > .scroll { padding: 0; }
 .one-sided .why { font-size: 14px; color: var(--muted); margin: 0 0 10px; max-width: 72ch; }
 
@@ -241,7 +274,7 @@ details.quiet > pre { margin-top: 0; }
 .step { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 2px 12px; padding: 12px 18px; border-top: 1px solid var(--line); }
 .step:first-child { border-top: 0; }
 .step > .icon { grid-row: span 2; margin-top: 2px; }
-.step > .more { grid-column: 2; display: flex; flex-direction: column; }
+.step > .more { grid-column: 2; display: flex; flex-direction: column; gap: 8px; }
 .step.passed > .icon { color: var(--pass); }
 .step.failed { background: var(--bad-bg); }
 .step.failed > .icon { color: var(--bad); }
@@ -350,6 +383,14 @@ footer { margin-top: 10px; text-align: center; }
   .tbl th, .tbl td { padding-left: 6px; padding-right: 6px; }
 }
 @media (max-width: 480px) {
+  /* Comparison tables reflow into one card per check: the check name on its own line, whole words,
+     then each result with its column name, so Change is never behind a horizontal scroll (#439). */
+  .tbl.cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .tbl.cards tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .tbl.cards tr:last-child { border-bottom: 0; }
+  .tbl.cards td { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 0; border: 0; }
+  .tbl.cards td:first-child { display: block; flex: 1 0 100%; overflow-wrap: break-word; }
+  .tbl.cards td[data-label]::before { content: attr(data-label); font: 700 11px var(--mono); letter-spacing: .8px; text-transform: uppercase; color: var(--muted); }
   h1 { font-size: 24px; }
   .panel { padding: 14px; }
   .grid { grid-template-columns: 1fr; }

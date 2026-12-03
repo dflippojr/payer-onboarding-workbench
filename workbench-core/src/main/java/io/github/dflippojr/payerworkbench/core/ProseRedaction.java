@@ -65,11 +65,13 @@ final class ProseRedaction {
             + ")\\\\*\"");
 
     /**
-     * What may lie between a name and its key separator, and between that and its value: quotes, whitespace (also any
-     * Unicode space separator, which Java's {@code \\s} leaves out) and escapes
-     * ({@code \\n}, a {@code \\u} escape, also spelling a quote or a colon), at any depth of backslashes.
+     * What may lie between a name and its key separator, and between that and its value: quotes, a separator character
+     * ({@link Redactor#SEPARATOR_CHARACTERS}: also any Unicode space separator or format character, which Java's
+     * {@code \\s} leaves out) and escapes ({@code \\n}, a {@code \\u} escape, also spelling a quote or a colon), at any
+     * depth of backslashes.
      */
-    private static final String GAP = "(?:[\\s\\p{Z}\u0085\"']|\\\\++(?:u[0-9A-Fa-f]{4}|[A-Za-z\"]))*+";
+    private static final String GAP =
+            "(?:[" + Redactor.SEPARATOR_CHARACTERS + "\"']|\\\\++(?:u[0-9A-Fa-f]{4}|[A-Za-z\"]))*+";
 
     /** A name's key separator, a colon or an equals sign, with the gap on both sides: the name is used as a key. */
     private static final Pattern TO_VALUE = Pattern.compile(GAP + "[:=]" + GAP);

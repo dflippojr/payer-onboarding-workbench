@@ -86,13 +86,16 @@ async function api(path, options) {
 
 async function init() {
   renderPendingSteps();
+  // Asked alongside the lists, so the picker renders once with its final cards (#441).
+  const featureCheck = api('api/features').catch(() => null);
   try {
     [payers, samples] = await Promise.all([api('api/payers'), api('api/samples')]);
   } catch (e) {
     $('payers').replaceChildren(h('p', { class: 'muted' }, `Could not load payers: ${e.message}`));
+    $('payers').removeAttribute('aria-busy');
     return;
   }
-  const features = await api('api/features').catch(() => null);
+  const features = await featureCheck;
   customEnabled = !!features && !!features.customEndpoints;
   if (features) renderPayerNotice();
   renderPayers();
@@ -233,6 +236,7 @@ function renderPayers() {
     h('input', { type: 'radio', name: 'payerId', value: CUSTOM, onchange: updateConnectionHints }),
     h('span', {}, h('strong', {}, 'Your own endpoint'),
       h('span', { class: 'meta' }, 'A payer you supply, e.g. a local reference server')))] : []));
+  $('payers').removeAttribute('aria-busy');
 }
 
 function authLabel(type) {
@@ -757,11 +761,12 @@ function renderComparison(baseline, shown, diff) {
     h('div', { class: 'blk' },
       h('h3', {}, 'Checks that changed'),
       changed.length
-        ? h('div', { class: 'scroll' }, h('table', { class: 'tbl' },
+        ? h('div', { class: 'scroll' }, h('table', { class: 'tbl cards' },
           h('thead', {}, h('tr', {}, ['Check', other, 'This run', 'Change'].map(t => h('th', { scope: 'col' }, t)))),
           h('tbody', {}, changed.map(([c, change, word]) => h('tr', {},
-            checkCell(c), h('td', {}, statusChip(c.before)), h('td', {}, statusChip(c.after)),
-            h('td', {}, changeWord(change, word)))))))
+            checkCell(c), h('td', { 'data-label': other }, statusChip(c.before)),
+            h('td', { 'data-label': 'This run' }, statusChip(c.after)),
+            h('td', { 'data-label': 'Change' }, changeWord(change, word)))))))
         : h('p', { class: 'muted small' }, 'No check changed result.'),
       h('p', { class: 'muted small' }, [...none.filter(Boolean), unchanged].join(' '))),
     ...(diff.oneSided.length ? [h('div', { class: 'blk' },
@@ -769,11 +774,11 @@ function renderComparison(baseline, shown, diff) {
         h('summary', {}, `Only in one run · ${plural(diff.oneSided.length, 'check')}`),
         h('p', { class: 'why' }, 'These checks ran in only one of the two runs, usually because a step was skipped. '
           + 'They are not counted as better or worse.'),
-        h('div', { class: 'scroll' }, h('table', { class: 'tbl' },
+        h('div', { class: 'scroll' }, h('table', { class: 'tbl cards' },
           h('thead', {}, h('tr', {}, ['Check', 'Reported by', 'Result'].map(t => h('th', { scope: 'col' }, t)))),
           h('tbody', {}, diff.oneSided.map(c => h('tr', {},
-            checkCell(c), h('td', {}, c.after ? 'This run only' : `${other} only`),
-            h('td', {}, statusChip(c.after || c.before)))))))))] : []));
+            checkCell(c), h('td', { 'data-label': 'Reported by' }, c.after ? 'This run only' : `${other} only`),
+            h('td', { 'data-label': 'Result' }, statusChip(c.after || c.before)))))))))] : []));
   $('comparison').hidden = false;
 }
 

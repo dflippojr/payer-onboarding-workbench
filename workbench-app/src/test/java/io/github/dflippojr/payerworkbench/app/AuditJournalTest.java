@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.github.dflippojr.payerworkbench.app.TestClocks.MutableClock;
 import io.github.dflippojr.payerworkbench.core.AuditEvent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
@@ -20,7 +21,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -539,14 +542,6 @@ class AuditJournalTest {
         assertFalse(Files.exists(dir.resolve(AuditJournal.MANIFEST)));
     }
 
-    private static final class MutableClock extends Clock {
-        Instant now;
-        MutableClock(Instant now) { this.now = now; }
-        @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
-        @Override public Clock withZone(java.time.ZoneId zone) { return this; }
-        @Override public Instant instant() { return now; }
-    }
-
     /** Serializes normally except for its second event. */
     private static final class FlakyMapper extends ObjectMapper {
         private int calls;
@@ -647,6 +642,60 @@ class AuditJournalTest {
         assertFalse(Files.exists(dir.resolve("audit-999999.jsonl")), "the oldest segment expires first");
         assertTrue(Files.exists(dir.resolve("audit-1000000.jsonl")));
         assertTrue(allText(dir).contains("\"reasonCode\":\"size_cap\""));
+    }
+
+    private static final Pattern ASCII_SEGMENT = Pattern.compile("audit-[0-9]{6}\\.jsonl");
+
+    private static List<String> segmentNames(Path dir) throws IOException {
+        return segments(dir).stream().map(p -> p.getFileName().toString()).toList();
+    }
+
+    // Under a FORMAT locale whose digits are not ASCII, segment names must still be ASCII, or a restart cannot recover them.
+    @Test
+    void aRestartUnderANonLatinFormatLocaleRecoversTheSegmentAndAppends() throws Exception {
+        Locale saved = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG"));
+        try {
+            assertNotEquals("1", String.format("%d", 1), "precondition: ar-EG must localize digits, or this proves nothing");
+            Path dir = tmp.resolve("journal");
+            AuditEvent before = event(NOW, "before-restart");
+            AuditJournal first = open(dir, DEFAULT, NOW);
+            first.append(before);
+            first.close();
+
+            AuditEvent after = event(NOW.plusSeconds(11), "after-restart");
+            open(dir, DEFAULT, NOW.plusSeconds(10)).append(after);
+
+            assertEquals(List.of("audit-000001.jsonl", "audit-000002.jsonl"), segmentNames(dir));
+            assertEquals(List.of("audit-000001"), manifestIds(dir), "the restart recovers and seals the first segment");
+            String text = allText(dir);
+            assertTrue(text.contains(before.eventId().toString()));
+            assertTrue(text.contains(after.eventId().toString()));
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, saved);
+        }
+    }
+
+    @Test
+    void rotationUnderANonLatinFormatLocaleNamesEverySegmentInAsciiInOrder() throws Exception {
+        Locale saved = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG"));
+        try {
+            assertNotEquals("1", String.format("%d", 1), "precondition: ar-EG must localize digits, or this proves nothing");
+            Path dir = tmp.resolve("journal");
+            AuditJournal journal = open(dir, new AuditJournal.Policy(Duration.ofDays(30), 600, 1_000_000), NOW);
+            for (int i = 0; i < 6; i++) {
+                journal.append(event(NOW.plusSeconds(i), "run-" + i));
+            }
+            List<String> names = segmentNames(dir);
+            assertTrue(names.size() >= 3, "the writes rotate at least twice");
+            for (int i = 0; i < names.size(); i++) {
+                assertTrue(ASCII_SEGMENT.matcher(names.get(i)).matches(), "ASCII digits only: " + names.get(i));
+                assertEquals(String.format(Locale.ROOT, "audit-%06d.jsonl", i + 1), names.get(i));
+            }
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, saved);
+        }
     }
 
     // Class check: the writer's audit-%06d names and the recogniser agree at every width, so no segment goes unseen.

@@ -1884,6 +1884,102 @@ class RedactorTest {
     }
 
     @Test
+    void readsUnicodeFormatAndControlSeparatorsBeforeAFieldsColonAsWhitespaceAndWritesTheOutputsForTheScanner()
+            throws Exception {
+        // #368 (owner decision 2026-11-30, option 3): between a generic secret field's closing quote and its colon, the
+        // Redactor reads every Unicode separator character as it reads a space there: Java's whitespace, every space,
+        // line and paragraph separator, NEL, and every format character. Each is generated from its Unicode category, so
+        // the whole class is covered. Every shape that masks the value with a space there must mask it with each of these
+        // characters there too, as spelled and, inside a JSON string, also as a unicode escape, at JSON-in-string levels
+        // 0 to 2, braced or not, after prose or not. The outputs must match the committed
+        // scanner-grids/generic-separator-unicode-grid.json.gz, where replay/test/leaks.test.mjs checks that the check
+        // accepts every one of them at all three entry points.
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85
+                    || Character.getType(c) == Character.FORMAT) {
+                separators.add(c);
+            }
+        }
+        assertEquals(199, separators.size());
+        List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey");
+        String value = "s3p4r4t0r";
+        List<String> values = List.of("null", "\"" + Redactor.MASK + "\"", "\"" + value + "\"", value);
+        List<String[]> pairs = new ArrayList<>();
+        List<String> wrong = new ArrayList<>();
+        int shapes = 0;
+        for (int separator : separators) {
+            for (String member : values) {
+                for (boolean braced : List.of(true, false)) {
+                    for (int level = 0; level <= 2; level++) {
+                        for (String prose : braced ? List.of("", "note: ") : List.of("note ")) {
+                            for (boolean escaped : level == 0 ? List.of(false) : List.of(false, true)) {
+                                String name = names.get(shapes++ % names.size());
+                                String field = "\"" + name + "\"@SEP@:" + member;
+                                String text = atLevel(braced ? "{" + field + "}" : prose + field, level);
+                                String lead = braced ? prose : "";
+                                String spelled = escaped ? escapedAtLevel(separator, level)
+                                        : new String(Character.toChars(separator));
+                                String in = lead + text.replace("@SEP@", spelled);
+                                String out = Redactor.redact(in);
+                                pairs.add(new String[] {in, out});
+                                boolean spaceMasks = !Redactor.redact(lead + text.replace("@SEP@", " ")).contains(value);
+                                if (spaceMasks && out.contains(value)) {
+                                    wrong.add(in);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(199 * 4 * 15, pairs.size());
+        assertTrue(wrong.isEmpty(), () -> wrong.size() + " of " + pairs.size() + " texts keep the value");
+        assertScannerGrid("generic-separator-unicode-grid", pairs);
+    }
+
+    @Test
+    void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
+        // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
+        // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is
+        // masked whole. replay/test/leaks.test.mjs checks the check's verdict on the same shapes at all three entry points.
+        List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey");
+        for (String name : names) {
+            for (int level = 0; level <= 2; level++) {
+                for (String colon : List.of("\\:", "\\\\:")) {
+                    for (String value : List.of("null", "\"" + Redactor.MASK + "\"")) {
+                        assertKept(atLevel("{\"" + name + "\"" + colon + ":" + value + "}", level));
+                    }
+                }
+                for (String space : List.of("\\n", "\\t", "\\r", "\\u0020", "\\\\n")) {
+                    String text = atLevel("{\\\"" + name + "\\\"" + space + ":null}", level);
+                    assertEquals(atLevel(Redactor.MASK, level), Redactor.redact(text), text);
+                }
+            }
+        }
+    }
+
+    /** {@code text} held in a JSON string {@code level} times, each time as {@code {"body":"..."}}, its other characters as they are. */
+    private static String atLevel(String text, int level) {
+        String out = text;
+        for (int i = 0; i < level; i++) {
+            out = "{\"body\":\"" + out.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
+        }
+        return out;
+    }
+
+    /** The code point {@code c} spelled as unicode escapes in a JSON string at {@code level} ({@code 1} or more). */
+    private static String escapedAtLevel(int c, int level) {
+        StringBuilder out = new StringBuilder();
+        for (char unit : Character.toChars(c)) {
+            out.append("\\".repeat(1 << (level - 1))).append(String.format("u%04X", (int) unit));
+        }
+        return out.toString();
+    }
+
+    @Test
     void masksASecretNameWhoseQuoteIsSpelledThroughAnEscapeChainOfAnyDepthAndWritesTheOutputsForTheScanner()
             throws Exception {
         // Review on a7a1eef: {"password\\u005cu0022: then a plain-quoted value was kept whole, because a quote counted only
@@ -2525,26 +2621,21 @@ class RedactorTest {
         // #352: the flattened view is read in the same walk of the levels as the other views, and spends its level's
         // nested budget, so each level's reads continue one budget and the work stays linear. About 1 MB each: JWKs with a
         // "-quoted member, names and values opening and closing on such quotes, and both nested once.
-        String u = "\\u0022";
-        String jwks = "[" + ("{\"kty\":\"oct\"," + u + "k" + u + ":\"PRIVK352\"},").repeat(30_000) + "{}]";
-        // Security round 1: values read past an escaped quote, or quoted a level down, with whitespace escaped a level down.
-        String b = String.valueOf((char) 92);
-        String escapedQuotes = "{\"kty\":\"oct\"," + ("" + u + "k" + u + ":" + u + "PRIVK352" + b + b + u + "x" + u + ",").repeat(25_000)
-                + "\"e\":1}";
-        List<String> texts = List.of(jwks, nested(jwks), ("{\"kty\":\"oct\"," + u + "d" + u + ":[" + u).repeat(40_000),
-                (u + "kty" + u + ":\"oct\",\"d\":" + u).repeat(60_000), escapedQuotes, nested(escapedQuotes),
-                ("{\"kty\":\"oct\"," + u + "d" + u + ":" + b + "\"").repeat(40_000),
-                nested(("{\"kty\":\"oct\"," + u + "d" + u + "\n:" + u).repeat(30_000)),
-                // Security round 2: kty after a value quoted a level down, names quoted through an escape chain, and
-                // values and structures that never close, read in the canonical form.
-                ("{" + u + "d" + u + ":" + b + "\"PRIVK352" + b + "\",\"kty\":\"oct\"},").repeat(30_000),
-                nested(("{\"kty\":\"oct\"," + b + "u005c" + u.substring(1) + "k" + u + ":[\"PRIVK352\"]},").repeat(20_000)),
-                ("{\"kty\":\"oct\",\"d\":[\"PRIVK352").repeat(40_000), ("\"kty\":\"d\":\"PRIVK352").repeat(50_000),
-                // Automated review on 697c3c9: a value opening on a long escape chain, then many quotes that might close it.
-                "{\"kty\":\"oct\",\"d\":" + b + "u005c".repeat(60_000) + "u0022PRIVK352" + (b + "\",").repeat(60_000) + "\"}",
-                // Automated review on 418139a: a JWK, then many strings each holding a delimiter that reads ambiguously.
-                "[{\"kty\":\"oct\",\"d\":\"PRIVK352\"}," + ("\"" + b + b + "u002c\",").repeat(250_000) + "1]");
-        assertTimeoutPreemptively(Duration.ofSeconds(20), () -> texts.forEach(text -> {
+        // #433: no fixed wall-clock budget, which measured the host's load. Each shape is timed with a thirty-second and a
+        // quarter of its repeat count (a ratio of 8), and its growth must stay near linear, as in findsJwksInLinearTime.
+        // The checks after the timing read the full length and count the reads of the nested budget, which do not depend
+        // on time.
+        List<String> small = unicodeQuotedJwksTexts(32);
+        List<String> large = unicodeQuotedJwksTexts(4);
+        List<String> tooSlow = growthBeyondLinear(small, large, String::length, text -> {
+            // #406: JSON no longer reaches the text rules through redact(text), so both overloads are timed.
+            Redactor.redact(text);
+            Redactor.redact(text, new ArrayList<>());
+        });
+        assertTrue(tooSlow.isEmpty(), "time grows more than " + MAX_GROWTH_PER_DOUBLING + " times per doubling of the text: "
+                + tooSlow);
+        List<String> full = unicodeQuotedJwksTexts(1);
+        for (String text : full) {
             // #406: JSON no longer reaches the text rules, so the leak check reads the whole Redactor; the budget checks
             // still read the text rules' JWK search on the text as it is.
             String out = Redactor.redact(text);
@@ -2557,10 +2648,44 @@ class RedactorTest {
                 assertTrue(before == null || before == read.before(), () -> "a fresh budget for " + read + " in " + reads);
                 assertTrue(read.before() <= 4 * text.length() + 1024, () -> read + " in " + reads);
             }
-        }));
+        }
         // #406 (gate change, toward masking): quoted with unicode escapes, the JWKS is no JSON value and kty follows its
         // first bracket, so it is masked whole (stage 1 masked each private value).
-        assertEquals(Redactor.MASK, Redactor.redact(jwks));
+        assertEquals(Redactor.MASK, Redactor.redact(full.get(0)));
+    }
+
+    /**
+     * The shapes of {@link #readsJwksWithUnicodeQuotedMembersInLinearTimeWithinTheNestedBudget}, each repeating its
+     * pattern {@code count / divisor} times: {@code 1} gives the full length, and element 0 is the JWKS.
+     */
+    private static List<String> unicodeQuotedJwksTexts(int divisor) {
+        String u = "\\u0022";
+        String b = String.valueOf((char) 92);
+        String jwks = "[" + ("{\"kty\":\"oct\"," + u + "k" + u + ":\"PRIVK352\"},").repeat(scaled(30_000, divisor)) + "{}]";
+        // Security round 1: values read past an escaped quote, or quoted a level down, with whitespace escaped a level down.
+        String escapedQuotes = "{\"kty\":\"oct\"," + ("" + u + "k" + u + ":" + u + "PRIVK352" + b + b + u + "x" + u + ",")
+                .repeat(scaled(25_000, divisor)) + "\"e\":1}";
+        return List.of(jwks, nested(jwks), ("{\"kty\":\"oct\"," + u + "d" + u + ":[" + u).repeat(scaled(40_000, divisor)),
+                (u + "kty" + u + ":\"oct\",\"d\":" + u).repeat(scaled(60_000, divisor)), escapedQuotes, nested(escapedQuotes),
+                ("{\"kty\":\"oct\"," + u + "d" + u + ":" + b + "\"").repeat(scaled(40_000, divisor)),
+                nested(("{\"kty\":\"oct\"," + u + "d" + u + "\n:" + u).repeat(scaled(30_000, divisor))),
+                // Security round 2: kty after a value quoted a level down, names quoted through an escape chain, and
+                // values and structures that never close, read in the canonical form.
+                ("{" + u + "d" + u + ":" + b + "\"PRIVK352" + b + "\",\"kty\":\"oct\"},").repeat(scaled(30_000, divisor)),
+                nested(("{\"kty\":\"oct\"," + b + "u005c" + u.substring(1) + "k" + u + ":[\"PRIVK352\"]},")
+                        .repeat(scaled(20_000, divisor))),
+                ("{\"kty\":\"oct\",\"d\":[\"PRIVK352").repeat(scaled(40_000, divisor)),
+                ("\"kty\":\"d\":\"PRIVK352").repeat(scaled(50_000, divisor)),
+                // Automated review on 697c3c9: a value opening on a long escape chain, then many quotes that might close it.
+                "{\"kty\":\"oct\",\"d\":" + b + "u005c".repeat(scaled(60_000, divisor)) + "u0022PRIVK352"
+                        + (b + "\",").repeat(scaled(60_000, divisor)) + "\"}",
+                // Automated review on 418139a: a JWK, then many strings each holding a delimiter that reads ambiguously.
+                "[{\"kty\":\"oct\",\"d\":\"PRIVK352\"}," + ("\"" + b + b + "u002c\",").repeat(scaled(250_000, divisor)) + "1]");
+    }
+
+    /** {@code count} divided by {@code divisor}: the repeat count of a shape at a given size. */
+    private static int scaled(int count, int divisor) {
+        return count / divisor;
     }
 
     @Test
