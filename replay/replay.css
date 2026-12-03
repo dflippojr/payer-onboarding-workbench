@@ -474,7 +474,7 @@
   .pw-btn { flex: 1 1 0; }
   /* Here the buttons share one row either way, so an off Show result gives Run the whole row. */
   .pw-btn.pw-off { display: none; }
-  .pw-hint { flex-basis: 100%; }
+  .pw-hint { flex-basis: 100%; order: 1; }
   .pw-replay pre { font-size: 0.72rem; }
 }
 

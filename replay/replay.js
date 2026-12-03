@@ -317,7 +317,8 @@ function createPlayer(run, report, hx, say) {
       h('div', { class: 'pw-runhead-text' },
         h(hx(0), { class: 'pw-title' }, run.title),
         h('p', { class: 'pw-meta' }, meta)),
-      h('div', { class: 'pw-controls' }, runButton, skipButton, hint)),
+      // Show result comes after the hint, so while it is off its reserved room is at the row's end.
+      h('div', { class: 'pw-controls' }, runButton, hint, skipButton)),
     result,
     h('section', { class: 'pw-section pw-timeline' },
       h(hx(1), {}, 'Step timeline'),
