@@ -8,6 +8,11 @@
 // verdict, the Fix, then why (folded on phones). Under prefers-reduced-motion, Run
 // shows the final state at once.
 //
+// The whole run is laid out at full size from the first frame (#449): every step, the
+// result card and Other findings are rendered when the run is picked and kept invisible
+// (visibility: hidden, aria-hidden) until their turn, so the panel never changes height
+// while it plays and the host page's scroll anchoring needs no help.
+//
 // Rendering is adapted from workbench-app/src/main/resources/static/app.js to the
 // report JSON (GET /api/runs/{id}/report?format=json), whose steps carry status and
 // elapsedMs at the top level.
@@ -209,11 +214,15 @@ function createPlayer(run, report, hx, say) {
   let done = null;
 
   const runButton = h('button', { type: 'button', class: 'pw-btn pw-primary' });
-  const skipButton = h('button', { type: 'button', class: 'pw-btn', hidden: true }, 'Show result');
+  // Show result keeps its place in the row while it is off (pw-off), so the controls do not
+  // reflow when playback starts and ends.
+  const skipButton = h('button', { type: 'button', class: 'pw-btn pw-skip' }, 'Show result');
   const hint = h('span', { class: 'pw-hint' },
     `${steps.length} recorded step${steps.length === 1 ? '' : 's'}, replayed in about ${seconds(total)}`);
-  const result = h('div', { class: 'pw-result-slot' });
-  const findings = h('section', { class: 'pw-section', hidden: true });
+  // The result card and Other findings are built now and only revealed when playback ends.
+  const result = h('div', { class: 'pw-result-slot' }, renderResult(report, hx));
+  const findings = h('section', { class: 'pw-section pw-findings' },
+    h(hx(1), {}, 'Other findings'), ...renderFindings(report.findings || [], hx));
   const list = h('ol', { class: 'pw-steps' }, items);
   runButton.addEventListener('click', () => play());
   skipButton.addEventListener('click', () => {
@@ -221,6 +230,7 @@ function createPlayer(run, report, hx, say) {
     runButton.focus?.();
   });
   setButton('Run', 'play');
+  setOff(skipButton, true);
 
   const meta = [
     report.payer && report.payer.displayName,
@@ -231,27 +241,28 @@ function createPlayer(run, report, hx, say) {
   ].filter(Boolean).join(' · ');
 
   function setButton(label, kind) {
-    runButton.replaceChildren(label, icon(kind, 16));
+    // The label's box is as wide as Replay, its longest word (CSS), so the row keeps its width.
+    runButton.replaceChildren(h('span', { class: 'pw-btn-label' }, h('span', {}, label)), icon(kind, 16));
   }
 
   // Steps after the break keep their recorded status: Run diagnostics still ran, so it
-  // shows passed or failed. Only the skipped ones are muted.
-  function setState(i, state) {
+  // shows passed or failed. Only the skipped ones are muted. A step that has not had its
+  // turn yet already shows its final state, invisibly (pw-pending), so it takes its full space.
+  function setState(i, state, pending = false) {
     const item = items[i];
     item.className = `pw-step ${state}${i > last ? ' pw-after' : ''}`;
     item.mark.replaceChildren(icon(KINDS[state] || 'info', 18));
     item.tag.className = `pw-status-tag ${state}`;
     item.tag.textContent = STATE_LABELS[state] || state;
-    show(item, true);
+    conceal(item, pending);
   }
 
   function reset() {
     stop();
     index = -1;
-    items.forEach(item => show(item, false));
-    result.replaceChildren();
-    findings.replaceChildren();
-    show(findings, false);
+    steps.forEach((s, i) => setState(i, s.status || 'skipped', true));
+    conceal(result, true);
+    conceal(findings, true);
   }
 
   function advance() {
@@ -274,7 +285,7 @@ function createPlayer(run, report, hx, say) {
       return finished;
     }
     setButton('Run', 'play');
-    show(skipButton, true);
+    setOff(skipButton, false);
     say(`Replaying ${run.title}…`);
     advance();
     return finished;
@@ -285,11 +296,10 @@ function createPlayer(run, report, hx, say) {
     timer = null;
     index = last;
     steps.forEach((s, i) => setState(i, s.status || 'skipped'));
-    result.replaceChildren(renderResult(report, hx));
-    findings.replaceChildren(h(hx(1), {}, 'Other findings'), ...renderFindings(report.findings || [], hx));
-    show(findings, true);
+    conceal(result, false);
+    conceal(findings, false);
     setButton('Replay', 'replay');
-    show(skipButton, false);
+    setOff(skipButton, true);
     say(`${run.title}: ${resultLine(report)}`);
     done?.();
     done = null;
@@ -307,7 +317,8 @@ function createPlayer(run, report, hx, say) {
       h('div', { class: 'pw-runhead-text' },
         h(hx(0), { class: 'pw-title' }, run.title),
         h('p', { class: 'pw-meta' }, meta)),
-      h('div', { class: 'pw-controls' }, runButton, skipButton, hint)),
+      // Show result comes after the hint, so while it is off its reserved room is at the row's end.
+      h('div', { class: 'pw-controls' }, runButton, hint, skipButton)),
     result,
     h('section', { class: 'pw-section pw-timeline' },
       h(hx(1), {}, 'Step timeline'),
@@ -336,7 +347,8 @@ function renderStep(step, hx, latency) {
     mark,
     h('div', { class: 'pw-step-head' },
       h(hx(2), {}, step.title || step.stepId),
-      tag),
+      // The slot reserves room for the widest word the tag can show (CSS).
+      h('span', { class: 'pw-tag-slot' }, tag)),
     step.status !== 'skipped' && h('span', { class: 'pw-latency' }, formatMs(step.elapsedMs || 0)),
     step.summary && h('p', { class: 'pw-summary' }, step.summary),
     latency && renderLatency(latency),
@@ -505,9 +517,26 @@ function badge(severity, word) {
   return h('span', { class: `pw-badge ${severity}` }, icon(KINDS[severity] || 'info', 12), word);
 }
 
-function show(el, on) {
-  if (on) el.removeAttribute('hidden');
-  else el.setAttribute('hidden', '');
+/**
+ * Keeps `el` in the layout at full size but invisible and out of the accessibility tree
+ * until its turn (visibility: hidden through pw-pending, plus aria-hidden).
+ */
+function conceal(el, on) {
+  const classes = el.className.split(' ').filter(c => c && c !== 'pw-pending');
+  if (on) classes.push('pw-pending');
+  el.className = classes.join(' ');
+  if (on) el.setAttribute('aria-hidden', 'true');
+  else el.removeAttribute('aria-hidden');
+}
+
+/** A control that is off: invisible and inert, but still holding its place in the row. */
+function setOff(el, off) {
+  const classes = el.className.split(' ').filter(c => c && c !== 'pw-off');
+  if (off) classes.push('pw-off');
+  el.className = classes.join(' ');
+  if (off) el.setAttribute('aria-hidden', 'true');
+  else el.removeAttribute('aria-hidden');
+  el.disabled = off;
 }
 
 function seconds(ms) {

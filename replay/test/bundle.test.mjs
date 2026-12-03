@@ -178,7 +178,11 @@ async function mountBundle(options = {}, { reducedMotion = false, narrow = false
 const readRun = run => JSON.parse(readFileSync(join(dist, ...run.file.split('/')), 'utf8'));
 const findRun = id => requireBundle().runs.find(r => r.id === id);
 const byClass = (el, cls) => el.findAll(n => n.className.split(' ').includes(cls));
-const visibleSteps = el => byClass(el, 'pw-step').filter(n => n.getAttribute('hidden') === null);
+/** Steps that can be seen: a step still to come is laid out but concealed (pw-pending, aria-hidden). */
+const concealed = n => n.className.split(' ').includes('pw-pending') || n.getAttribute('hidden') !== null;
+const visibleSteps = el => byClass(el, 'pw-step').filter(n => !concealed(n));
+/** The result card, if it can be seen: it is built with the run and concealed until playback ends. */
+const shownResults = el => byClass(el, 'pw-result').filter(n => !concealed(n.parentNode));
 const statusText = el => byClass(el, 'pw-status')[0].textContent;
 const runButton = el => el.findAll(n => n.tagName === 'BUTTON')[0];
 /** The kinds of the decorative SVG status icons inside `el`, in document order. */
@@ -316,7 +320,10 @@ test('Run plays the steps in order, then stops at the failing step', async () =>
       assert.equal(shown[i].className, 'pw-step active');
       assert.ok(shown[i].textContent.includes(report.steps[i].title));
       for (let j = 0; j < i; j++) assert.equal(shown[j].className, `pw-step ${report.steps[j].status}`);
-      assert.equal(byClass(el, 'pw-result').length, 0, 'result shown before the run ended');
+      // The steps still to come are laid out at full size but hidden from assistive technology.
+      for (const later of byClass(el, 'pw-step').slice(i + 1)) assert.equal(later.getAttribute('aria-hidden'), 'true');
+      assert.equal(shownResults(el).length, 0, 'result shown before the run ended');
+      assert.equal(byClass(el, 'pw-result-slot')[0].getAttribute('aria-hidden'), 'true', 'result announced before the run ended');
       assert.equal(statusText(el), `Replaying ${run.title}…`, 'announced once, not per step');
       assert.equal(runButton(el).getAttribute('disabled'), null, 'Run must keep keyboard focus while playing');
       mock.timers.tick(durations[i]);
@@ -336,7 +343,7 @@ test('Run plays the steps in order, then stops at the failing step', async () =>
     }
     assert.ok(report.steps.slice(stop + 1).some(s => s.status === 'skipped'));
     assert.ok(report.steps.slice(stop + 1).some(s => s.status !== 'skipped'), 'a step after the break should have run');
-    assert.equal(byClass(el, 'pw-result').length, 1);
+    assert.equal(shownResults(el).length, 1);
     assert.ok(runButton(el).textContent.startsWith('Replay'));
     assert.equal(statusText(el), `${run.title}: onboarding would fail. ${report.findings.find(f => f.severity === 'FAIL').title}.`);
   } finally {
@@ -413,7 +420,7 @@ test('under reduced motion, Run shows the final state at once', async () => {
     runButton(el).dispatch('click');
     assert.equal(visibleSteps(el).length, report.steps.length);
     assert.equal(byClass(el, 'active').length, 0, 'no step should be pulsing');
-    assert.equal(byClass(el, 'pw-result').length, 1);
+    assert.equal(shownResults(el).length, 1);
     assert.ok(statusText(el).startsWith(`${run.title}: onboarding would fail.`));
   } finally {
     mock.timers.reset();
