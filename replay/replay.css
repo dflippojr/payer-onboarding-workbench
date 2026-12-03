@@ -125,12 +125,22 @@
 .pw-badge.FAIL, .pw-status-tag.failed { color: var(--pw-fail); background: var(--pw-fail-bg); }
 .pw-badge.INFO { color: var(--pw-info); background: var(--pw-info-bg); }
 .pw-status-tag.skipped { color: var(--pw-muted); }
-/* A step's tag is as wide as its widest word ("running" while it plays), so swapping the word
-   never rewraps the step's head. */
-.pw-status-tag { display: inline-grid; justify-items: start; }
-.pw-status-tag > span,
-.pw-status-tag::after { grid-area: 1 / 1; }
-.pw-status-tag::after { content: "running"; content: "running" / ""; visibility: hidden; }
+/* A step's tag sits in a slot that also holds an invisible "running" tag, its widest word, so
+   swapping the word never rewraps the step's head. The visible tag keeps its own size. */
+.pw-tag-slot { display: inline-grid; justify-items: start; }
+.pw-tag-slot > .pw-status-tag,
+.pw-tag-slot::after { grid-area: 1 / 1; }
+.pw-tag-slot::after {
+  content: "running";
+  content: "running" / "";
+  visibility: hidden;
+  padding: 0 0.5rem;
+  border: 1px solid transparent;
+  font: 700 0.7rem/1.6 var(--pw-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
 .pw-status-tag.active { color: var(--pw-accent); }
 
 /* ---- scenario picker ---- */

@@ -271,5 +271,9 @@ test('the finished replay shows every step, the result and the findings in order
   await expect(page.locator('.pw-step')).toHaveCount(report.steps.length);
   for (const step of await page.locator('.pw-step').all()) await expect(step).toBeVisible();
   await expect(page.locator('.pw-status-tag').first()).toHaveText(report.steps[0].status);
+  // A finished tag keeps its own width: the room for "running" is reserved beside it, not inside it.
+  const [tagWidth, slotWidth] = await page.locator('.pw-status-tag').first()
+    .evaluate(tag => [tag.getBoundingClientRect().width, tag.parentElement!.getBoundingClientRect().width]);
+  if (report.steps[0].status === 'passed') expect(tagWidth, 'PASSED tag is not stretched to RUNNING').toBeLessThan(slotWidth);
   await expect(page.getByRole('button', { name: /^Replay/ })).toBeVisible();
 });

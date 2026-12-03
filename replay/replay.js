@@ -253,7 +253,7 @@ function createPlayer(run, report, hx, say) {
     item.className = `pw-step ${state}${i > last ? ' pw-after' : ''}`;
     item.mark.replaceChildren(icon(KINDS[state] || 'info', 18));
     item.tag.className = `pw-status-tag ${state}`;
-    item.word.textContent = STATE_LABELS[state] || state;
+    item.tag.textContent = STATE_LABELS[state] || state;
     conceal(item, pending);
   }
 
@@ -341,15 +341,14 @@ function renderStep(step, hx, latency) {
   const lines = exchanges.length ? [] : (step.exchanges || []);
   const extra = Object.fromEntries(Object.entries(details).filter(([k]) => k !== 'status' && k !== 'exchanges'));
   const hasExtra = Object.keys(extra).length > 0;
-  // The word sits in its own span; the tag reserves room for the widest word it can show (CSS).
-  const word = h('span', {});
-  const tag = h('span', { class: 'pw-status-tag' }, word);
+  const tag = h('span', { class: 'pw-status-tag' });
   const mark = h('span', { class: 'pw-step-mark' });
   const item = h('li', { class: 'pw-step' },
     mark,
     h('div', { class: 'pw-step-head' },
       h(hx(2), {}, step.title || step.stepId),
-      tag),
+      // The slot reserves room for the widest word the tag can show (CSS).
+      h('span', { class: 'pw-tag-slot' }, tag)),
     step.status !== 'skipped' && h('span', { class: 'pw-latency' }, formatMs(step.elapsedMs || 0)),
     step.summary && h('p', { class: 'pw-summary' }, step.summary),
     latency && renderLatency(latency),
@@ -361,7 +360,6 @@ function renderStep(step, hx, latency) {
         hasExtra && [h('p', { class: 'pw-label' }, 'Step details'), h('pre', { tabindex: '0' }, JSON.stringify(extra, null, 2))],
         h('p', { class: 'pw-muted' }, 'Secrets, tokens and signatures were redacted before this run was recorded.'))));
   item.tag = tag;
-  item.word = word;
   item.mark = mark;
   return item;
 }
