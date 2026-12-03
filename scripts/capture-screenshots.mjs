@@ -285,7 +285,8 @@ async function main() {
       await new Promise(r => setTimeout(r, 150)); // past most of the step's fade-in
       await replay.shot('replay-playing.png', { height: 1100, scrollY: await replay.top('#replay', 18), dir: process.env.CAPTURE_PLAYBACK_DIR });
     }
-    await replay.waitFor(`document.querySelector('#replay .pw-result')?.textContent.includes('auth.jwt-audience')`,
+    // The result card is laid out from the start and concealed (pw-pending) until playback ends.
+    await replay.waitFor(`document.querySelector('#replay .pw-result-slot:not(.pw-pending) .pw-result')?.textContent.includes('auth.jwt-audience')`,
       'the auth.jwt-audience result card in the replay');
     await new Promise(r => setTimeout(r, 400));
     const replayHeight = await replay.eval(`Math.ceil(document.getElementById('replay').getBoundingClientRect().height) + 36`);

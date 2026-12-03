@@ -70,6 +70,14 @@
 
 .pw-replay [hidden] { display: none !important; }
 
+/* The whole run is laid out from the first frame (#449): a step, the result card or Other
+   findings that has not had its turn yet keeps its full size but stays invisible, and out of
+   the accessibility tree and the focus order, so the widget never grows while it plays. Its
+   entrance animation starts when it is revealed. */
+.pw-replay .pw-pending { visibility: hidden; }
+.pw-replay .pw-pending,
+.pw-replay .pw-pending * { animation: none !important; }
+
 .pw-icon { flex: none; vertical-align: middle; }
 
 .pw-sr {
@@ -117,6 +125,12 @@
 .pw-badge.FAIL, .pw-status-tag.failed { color: var(--pw-fail); background: var(--pw-fail-bg); }
 .pw-badge.INFO { color: var(--pw-info); background: var(--pw-info-bg); }
 .pw-status-tag.skipped { color: var(--pw-muted); }
+/* A step's tag is as wide as its widest word ("running" while it plays), so swapping the word
+   never rewraps the step's head. */
+.pw-status-tag { display: inline-grid; justify-items: start; }
+.pw-status-tag > span,
+.pw-status-tag::after { grid-area: 1 / 1; }
+.pw-status-tag::after { content: "running"; content: "running" / ""; visibility: hidden; }
 .pw-status-tag.active { color: var(--pw-accent); }
 
 /* ---- scenario picker ---- */
@@ -213,6 +227,13 @@
   cursor: pointer;
 }
 .pw-btn.pw-primary { background: var(--pw-accent); color: var(--pw-on-accent); }
+/* Run and Replay take the same room. */
+.pw-btn-label { display: inline-grid; justify-items: center; }
+.pw-btn-label > span,
+.pw-btn-label::after { grid-area: 1 / 1; }
+.pw-btn-label::after { content: "Replay"; content: "Replay" / ""; visibility: hidden; }
+/* Show result keeps its place while it is off, so the controls do not reflow when it comes and goes. */
+.pw-btn.pw-off { visibility: hidden; }
 .pw-hint { color: var(--pw-muted); font-size: 0.85rem; }
 
 /* The result card: a tinted band with the verdict, then the Fix and the explanation.
@@ -451,6 +472,8 @@
   .pw-choice-line { display: flex; padding-top: 0; }
   .pw-controls { width: 100%; }
   .pw-btn { flex: 1 1 0; }
+  /* Here the buttons share one row either way, so an off Show result gives Run the whole row. */
+  .pw-btn.pw-off { display: none; }
   .pw-hint { flex-basis: 100%; }
   .pw-replay pre { font-size: 0.72rem; }
 }

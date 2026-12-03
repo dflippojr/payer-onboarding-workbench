@@ -206,17 +206,27 @@ test('steps are revealed one at a time; the ones still to come, the result and t
   const run = await defaultRun();
   await page.route(`${HOST}/**`, route => serve(route, run));
   await page.goto(`${HOST}/`);
-  // While the first step plays, every later step, the result card and Other findings are hidden from
-  // sight and from assistive technology.
+  // While the run plays, the accessibility tree holds the steps that have had their turn and none
+  // after them, and neither the result card nor Other findings until every step has shown. Each
+  // snapshot is taken in one call, so it is one consistent state.
   const steps = page.locator('.pw-step');
-  await expect(steps.first()).toHaveClass(/\bactive\b/);
+  await expect(steps.first()).toBeVisible();
   const titles = await steps.locator('.pw-step-head > :first-child').allTextContents();
   expect(titles.length).toBeGreaterThan(2);
-  const tree = await page.locator('.pw-run').ariaSnapshot();
-  expect(tree).toContain(titles[0]);
-  for (const title of titles.slice(1)) expect(tree, `"${title}" announced before its turn`).not.toContain(title);
-  expect(tree).not.toContain('Other findings');
-  expect(tree).not.toContain('Onboarding would');
+  const finished = () => page.evaluate(() => (window as unknown as { __heights: Heights }).__heights.finished);
+  const counts: number[] = [];
+  while (!(await finished()) && counts.length < 100) {
+    const tree = await page.locator('.pw-run').ariaSnapshot();
+    const present = titles.map(title => tree.includes(`heading "${title}"`));
+    const count = present.filter(Boolean).length;
+    expect(present.slice(0, count).every(Boolean), `only the first ${count} steps announced:\n${tree}`).toBe(true);
+    if (count < titles.length) {
+      expect(tree, 'Other findings announced early').not.toContain('Other findings');
+      expect(tree, 'result announced early').not.toContain('Onboarding would');
+    }
+    counts.push(count);
+  }
+  expect(counts[0], 'the first snapshot is taken mid-run').toBeLessThan(titles.length);
 
   await expect.poll(() => page.evaluate(() => (window as unknown as { __heights: Heights }).__heights.finished),
     { timeout: 20_000 }).toBe(true);
