@@ -4,15 +4,27 @@
 //   node scripts/vendor-into-site.mjs --check <site>/public/workbench         exit 0 current, 1 stale, 2 could not tell
 // Vendoring overwrites the bundle's files in the target and drops recorded runs the new bundle
 // no longer has (runs/*.json); nothing else in the target is touched.
+// It refuses, before changing anything, a target whose paths resolve (through symlinks or
+// junctions) outside the target or into the bundle. Each copied file is written to a new
+// temporary file and renamed over its name, so a link at that name is replaced, not followed.
+// Folders are resolved again, and must lie inside the target and outside the bundle, at these
+// points: the runs folder just before each stale run is removed (by its real path); each folder
+// just before it is created; and the folder of each copied file before its temporary file is
+// made, just before the rename, and before the temporary file is removed after a failure. At the
+// last two points the folder must also still resolve to where the temporary file was made; a
+// cleanup that fails that check is skipped and the original failure is reported. The folder
+// that holds the target is trusted: vendoring assumes no other process changes the target or
+// that folder while it runs, and the checks narrow, but do not close, the window for a change.
 // The published bundle is the rolling replay-bundle pre-release that publish-replay-bundle.yml
 // replaces after every green CI run on main. WORKBENCH_RELEASE_URL and WORKBENCH_API_URL point
 // the release modes elsewhere (the tests use a local server); GITHUB_TOKEN, when set, is sent to
 // the GitHub API only. This script needs nothing but Node 22+ and tar, so a website repository
 // can run a copy of it without building this project.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import nodePath, { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
@@ -21,12 +33,149 @@ export const RELEASE_URL = 'https://github.com/dflippojr/payer-onboarding-workbe
 export const API_URL = 'https://api.github.com/repos/dflippojr/payer-onboarding-workbench';
 export const BUNDLE_ASSET = 'replay-bundle.tar.gz';
 
-const inside = (child, parent) => {
-  const rel = relative(parent, child);
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-};
+/** Whether child is parent or lies under it, by path text; path is node:path or one of its platform variants. */
+export function insidePath(child, parent, path = nodePath) {
+  const rel = path.relative(parent, child);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+const inside = (child, parent) => insidePath(child, parent);
 
-/** Copies every file under dist into target, after removing the target's runs/*.json. Returns the file count. */
+/** The path's real location: links (and Windows junctions) are followed in the part that exists; the rest is appended. */
+export function realLocation(path) {
+  const missing = [];
+  for (let p = resolve(path); ; p = dirname(p)) {
+    if (existsSync(p)) return join(realpathSync.native(p), ...missing);
+    try {
+      lstatSync(p);
+    } catch {
+      if (dirname(p) === p) return resolve(path);
+      missing.unshift(basename(p));
+      continue;
+    }
+    throw new Error(`Refusing ${path}: ${p} is a link to nothing, so where it leads cannot be told.`);
+  }
+}
+
+/**
+ * Refuses path when it, or any folder between the trusted base and it, is a symlink or a
+ * junction, or when it is a file with other hard links. Parts that do not exist yet are fine.
+ * Call it just before removing or opening path.
+ */
+export function refuseLinkedPath(path, base) {
+  const full = resolve(path);
+  const top = resolve(base);
+  if (!insidePath(full, top)) throw new Error(`Refusing ${path}: it is not under ${base}.`);
+  const parts = relative(top, full).split(sep).filter(Boolean);
+  for (let i = 1; i <= parts.length; i++) {
+    const p = join(top, ...parts.slice(0, i));
+    let entry;
+    try {
+      entry = lstatSync(p);
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    if (entry.isSymbolicLink()) throw new Error(`Refusing ${path}: ${p} is a link (a symlink or junction); replace it with a plain folder.`);
+    if (i === parts.length && entry.isFile() && entry.nlink > 1) throw new Error(`Refusing ${path}: it is a file with other hard links.`);
+  }
+}
+
+/** Refuses, through refuse, a path whose real location is outside within or inside avoid. */
+function checkResolved(path, real, { within, avoid, refuse }) {
+  if (!insidePath(real, within)) refuse(`${path} resolves outside the destination, to ${real}`);
+  if (avoid && insidePath(real, avoid)) refuse(`${path} resolves into the bundle, to ${real}`);
+}
+
+/**
+ * Checks, before anything is changed, every destination path vendoring will remove or write
+ * through: the destination itself, its runs folder and stale runs, and each folder and file on
+ * the way to every copied file. Each must resolve inside the destination and outside the bundle.
+ */
+function checkDestination(dist, target, files, staleRuns) {
+  const realDist = realpathSync.native(dist);
+  const realTarget = realLocation(target);
+  const refuse = why => {
+    throw new Error(`Refusing to vendor into ${target}: ${why}. Pick a plain folder outside the bundle that does not contain this repository.`);
+  };
+  if (insidePath(realTarget, realDist) || insidePath(realpathSync.native(root), realTarget)) {
+    refuse(`it resolves to ${realTarget}, inside the bundle or around this repository`);
+  }
+  const paths = new Set([join(target, 'runs'), ...staleRuns.map(name => join(target, 'runs', name))]);
+  for (const file of files) {
+    const parts = file.split(sep);
+    for (let i = 1; i <= parts.length; i++) paths.add(join(target, ...parts.slice(0, i)));
+  }
+  for (const path of paths) {
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch {
+      continue; // not there yet: vendoring creates it inside a folder already checked
+    }
+    let real;
+    try {
+      real = realpathSync.native(path);
+    } catch {
+      refuse(`${path} is a link to nothing`);
+    }
+    if (!insidePath(real, realTarget)) refuse(`${path} resolves outside the destination, to ${real}`);
+    if (insidePath(real, realDist)) refuse(`${path} resolves into the bundle, to ${real}`);
+    if (!entry.isSymbolicLink() && !entry.isDirectory() && !entry.isFile()) refuse(`${path} is neither a file nor a folder`);
+  }
+  return { within: realTarget, avoid: realDist, refuse };
+}
+
+/**
+ * Writes data to dir/name through a new file created only if absent ("wx") in the folder's real
+ * location, then renamed over the name, so whatever is at the name (a file, a hard link or a
+ * symlink) is replaced rather than written into. The folder is resolved, and must be inside within
+ * (and outside avoid, when given), before the temporary file is made, again just before the
+ * rename, and again before the temporary file is removed after a failure; dir and the temporary
+ * file's folder must both still resolve to where the temporary file was made. A cleanup that
+ * fails that check is skipped, nothing is removed, and the original failure is thrown.
+ * hooks.beforeRename and hooks.beforeCleanup, given the temporary file's path, are for tests.
+ */
+export function replaceFile(dir, name, data, { within, avoid, refuse = why => { throw new Error(`Refusing: ${why}.`); }, hooks = {} }) {
+  const realDir = realpathSync.native(dir);
+  checkResolved(dir, realDir, { within, avoid, refuse });
+  const temp = join(realDir, `.${name}.vendor-${randomBytes(6).toString('hex')}.tmp`);
+  // Refuses unless dir and the temporary file's folder still resolve to realDir, inside within.
+  const recheck = () => {
+    for (const path of [dir, dirname(temp)]) {
+      const now = realpathSync.native(path);
+      checkResolved(path, now, { within, avoid, refuse });
+      if (now !== realDir) refuse(`${path} now resolves to ${now}, not ${realDir} where the temporary file was made`);
+    }
+  };
+  const fd = openSync(temp, 'wx');
+  try {
+    try {
+      writeFileSync(fd, data);
+    } finally {
+      closeSync(fd);
+    }
+    hooks.beforeRename?.(temp);
+    recheck();
+    renameSync(temp, join(realDir, name));
+  } catch (error) {
+    hooks.beforeCleanup?.(temp);
+    let safe = true;
+    try {
+      recheck();
+    } catch {
+      safe = false; // never remove through a folder that no longer resolves where it did
+    }
+    if (safe) rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Copies every file under dist into target, after removing the target's runs/*.json; each copied
+ * file replaces what is at its name instead of writing into it. Returns the file count. Refuses,
+ * before changing anything, a target whose paths resolve outside it or into dist, and checks each
+ * folder again just before it is changed.
+ */
 export function vendor(dist, target) {
   if (!existsSync(join(dist, 'manifest.json'))) throw new Error(`No bundle in ${dist}: it has no manifest.json.`);
   if (inside(target, dist) || inside(root, target)) {
@@ -46,14 +195,20 @@ export function vendor(dist, target) {
     }
   })(dist);
   const runsDir = join(target, 'runs');
-  if (existsSync(runsDir)) {
-    for (const name of readdirSync(runsDir).filter(n => n.endsWith('.json'))) {
-      rmSync(join(runsDir, name));
-    }
+  const staleRuns = existsSync(runsDir) && statSync(runsDir).isDirectory()
+    ? readdirSync(runsDir).filter(n => n.endsWith('.json'))
+    : [];
+  const resolved = checkDestination(dist, target, files, staleRuns);
+  for (const name of staleRuns) {
+    const realRuns = realpathSync.native(runsDir);
+    checkResolved(runsDir, realRuns, resolved);
+    rmSync(join(realRuns, name));
   }
   for (const file of files) {
-    mkdirSync(resolve(target, file, '..'), { recursive: true });
-    copyFileSync(join(dist, file), join(target, file));
+    const dir = resolve(target, file, '..');
+    checkResolved(dir, realLocation(dir), resolved);
+    mkdirSync(dir, { recursive: true });
+    replaceFile(dir, basename(file), readFileSync(join(dist, file)), resolved);
   }
   return files.length;
 }
