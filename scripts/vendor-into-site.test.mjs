@@ -453,3 +453,14 @@ test('vendor replaces an existing output that is a symlink with a regular file, 
   assert.equal(readFileSync(join(target, 'keep', 'original.js'), 'utf8'), 'site file');
   assert.deepEqual(listing(target), ['keep', 'manifest.json', 'replay.js']);
 });
+
+test('vendor leaves no temporary file behind when a copy cannot replace its name', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const target = site('9c386b11a911');
+  mkdirSync(join(target, 'replay.js'));
+  writeFileSync(join(target, 'replay.js', 'inside.txt'), 'site file');
+  assert.throws(() => vendor(dist, target));
+  assert.deepEqual(listing(target).filter(name => name.includes('.vendor-')), []);
+  assert.equal(readFileSync(join(target, 'replay.js', 'inside.txt'), 'utf8'), 'site file');
+});

@@ -12,7 +12,8 @@
 // the GitHub API only. This script needs nothing but Node 22+ and tar, so a website repository
 // can run a copy of it without building this project.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import nodePath, { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,11 +83,37 @@ function checkDestination(dist, target, files, staleRuns) {
     if (insidePath(real, realDist)) refuse(`${path} resolves into the bundle, to ${real}`);
     if (!entry.isSymbolicLink() && !entry.isDirectory() && !entry.isFile()) refuse(`${path} is neither a file nor a folder`);
   }
+  return { realDist, realTarget, refuse };
 }
 
 /**
- * Copies every file under dist into target, after removing the target's runs/*.json. Returns the
- * file count. Refuses, before changing anything, a target whose paths resolve outside it or into dist.
+ * Writes src to dir/name through a new file created only if absent ("wx") in the folder's real
+ * location, then renamed over the name, so whatever is at the name (a file, a hard link or a
+ * symlink) is replaced rather than written into. The folder is resolved again here and must
+ * still be inside the destination and outside the bundle.
+ */
+function replaceFile(src, dir, name, { realDist, realTarget, refuse }) {
+  const realDir = realpathSync.native(dir);
+  if (!insidePath(realDir, realTarget)) refuse(`${dir} resolves outside the destination, to ${realDir}`);
+  if (insidePath(realDir, realDist)) refuse(`${dir} resolves into the bundle, to ${realDir}`);
+  const temp = join(realDir, `.${name}.vendor-${randomBytes(6).toString('hex')}.tmp`);
+  const fd = openSync(temp, 'wx');
+  try {
+    try {
+      writeFileSync(fd, readFileSync(src));
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, join(realDir, name));
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Copies every file under dist into target, after removing the target's runs/*.json; each copied
+ * file replaces what is at its name instead of writing into it. Returns the file count. Refuses, before changing anything, a target whose paths resolve outside it or into dist.
  */
 export function vendor(dist, target) {
   if (!existsSync(join(dist, 'manifest.json'))) throw new Error(`No bundle in ${dist}: it has no manifest.json.`);
@@ -110,11 +137,12 @@ export function vendor(dist, target) {
   const staleRuns = existsSync(runsDir) && statSync(runsDir).isDirectory()
     ? readdirSync(runsDir).filter(n => n.endsWith('.json'))
     : [];
-  checkDestination(dist, target, files, staleRuns);
+  const resolved = checkDestination(dist, target, files, staleRuns);
   for (const name of staleRuns) rmSync(join(runsDir, name));
   for (const file of files) {
-    mkdirSync(resolve(target, file, '..'), { recursive: true });
-    copyFileSync(join(dist, file), join(target, file));
+    const dir = resolve(target, file, '..');
+    mkdirSync(dir, { recursive: true });
+    replaceFile(join(dist, file), dir, basename(file), resolved);
   }
   return files.length;
 }
