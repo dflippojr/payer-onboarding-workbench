@@ -22,9 +22,9 @@ import java.util.function.Function;
  * replay cache they keep. In order: the token is present and parses as a signed JWT, its alg is allowed, its
  * {@code iss} is registered, the payer's own issuer check passes, {@code kid} is present, the signature verifies
  * against the issuer's registered JWKS, {@code aud} is exactly the expected audience, {@code exp} is present and not
- * past (plus the payer's optional caps on exp and iat), {@code jti} is present, and the {@code iss|jti} pair has not
- * been seen while its assertion is still valid. Each payer supplies its error factory, its messages and its
- * {@link Policy}; the order and the replay cache are the same for both.
+ * past (plus the payer's optional caps on exp and iat), {@code jti} is present, and the ({@code iss}, {@code jti})
+ * pair has not been seen while its assertion is still valid. Each payer supplies its error factory, its messages
+ * and its {@link Policy}; the order and the replay cache are the same for both.
  */
 final class ClientJwtValidator {
 
@@ -51,6 +51,17 @@ final class ClientJwtValidator {
             Objects.requireNonNull(expired, "expired");
             Objects.requireNonNull(missingJti, "missingJti");
             Objects.requireNonNull(replay, "replay");
+        }
+    }
+
+    /**
+     * A replay-cache key: the issuer and the jti as separate fields, so each distinct pair has its own entry and only
+     * the same issuer presenting the same jti again is a replay.
+     */
+    record ReplayKey(String issuer, String jti) {
+        ReplayKey {
+            Objects.requireNonNull(issuer, "issuer");
+            Objects.requireNonNull(jti, "jti");
         }
     }
 
@@ -96,7 +107,8 @@ final class ClientJwtValidator {
     private final Clock clock;
     private final Policy policy;
     private final Messages messages;
-    private final Map<String, Instant> usedJtis = new ConcurrentHashMap<>();
+    /** The jtis held against replay, each under its issuer and jti, with the exp of the assertion that used it. */
+    private final Map<ReplayKey, Instant> usedJtis = new ConcurrentHashMap<>();
     /**
      * Guards replay admission. Reading the clock, checking the times, evicting expired jtis and recording this jti
      * happen under it as one decision, and the timer sweep takes it too, so no eviction can land between another
@@ -181,7 +193,7 @@ final class ClientJwtValidator {
             // Times are checked before the jti is recorded, so a refused assertion never occupies the cache. This
             // eviction keeps the map tidy on every accepted assertion; a payer may also call sweepExpired on a timer.
             evictExpired(now);
-            if (usedJtis.putIfAbsent(issuer + "|" + jti, expiry) != null) {
+            if (usedJtis.putIfAbsent(new ReplayKey(issuer, jti), expiry) != null) {
                 throw rejected.apply(messages.replay().apply(jti));
             }
         }
