@@ -124,6 +124,28 @@ class RegisteredJwksPublicationTest {
         });
     }
 
+    @Test
+    void parseExecutorThatRefusesWorkFailsTheFetchAtOnce() {
+        controls.publish("kid-a", oldKey).autoReply = true;
+        RegisteredJwks verifier = controls.verifier(controls.options(DEADLINE).parseExecutor(task -> {
+            throw new java.util.concurrent.RejectedExecutionException("full");
+        }));
+        MockPayer.HttpError error = assertTimeoutPreemptively(WITHIN,
+                () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", oldKey), ISSUER, "kid-a")));
+        assertEquals("Could not fetch JWKS for iss 'client' from " + JwksFetchControls.URL
+                + ": too many key sets waiting to be parsed", error.getMessage());
+        assertEquals(List.of(), verifier.cachedKeyIds(ISSUER));
+    }
+
+    @Test
+    void unregisteredIssuerIsRejectedWithoutAFetch() {
+        RegisteredJwks verifier = controls.verifier(controls.options(DEADLINE));
+        MockPayer.HttpError error = assertThrows(MockPayer.HttpError.class,
+                () -> verifier.verify(jwt("kid-a", oldKey), "someone-else", "kid-a"));
+        assertEquals("No JWKS URL is registered for iss 'someone-else'", error.getMessage());
+        assertEquals(0, controls.sends.get());
+    }
+
     /** Verifies on another thread; completes with the rejection, or null when the JWT verified. */
     static CompletableFuture<Throwable> attempt(RegisteredJwks verifier, String keyId, KeyPair key) {
         CompletableFuture<Throwable> outcome = new CompletableFuture<>();

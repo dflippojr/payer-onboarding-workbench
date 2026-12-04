@@ -12,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.text.ParseException;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -19,9 +20,9 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -91,11 +92,12 @@ final class RegisteredJwks {
         Options beforePublish(Consumer<String> value) { beforePublish = value; return this; }
     }
 
-    private final Map<String, URI> jwksUrls;
-    private final Map<String, JWKSet> jwksCache = new ConcurrentHashMap<>();
-    private final Map<String, CompletableFuture<JWKSet>> inFlight = new ConcurrentHashMap<>();
+    /** One entry per registered issuer, made up front, so an unregistered {@code iss} never creates any state. */
+    private final Map<String, IssuerKeys> issuers;
     private final Duration fetchDeadline;
+    private final LongSupplier nanoClock;
     private final Scheduler scheduler;
+    private final Executor parseExecutor;
     private final Transport transport;
     private final Consumer<String> beforePublish;
     private final int maxBodyBytes;
@@ -106,10 +108,14 @@ final class RegisteredJwks {
     }
 
     RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected, Options options) {
-        this.jwksUrls = Map.copyOf(urls);
+        Map<String, IssuerKeys> byIssuer = new HashMap<>();
+        urls.forEach((issuer, url) -> byIssuer.put(issuer, new IssuerKeys(issuer, url)));
+        this.issuers = Map.copyOf(byIssuer);
         this.rejected = rejected;
         this.fetchDeadline = options.deadline;
+        this.nanoClock = Objects.requireNonNull(options.nanoClock, "nanoClock");
         this.scheduler = Objects.requireNonNull(options.scheduler, "scheduler");
+        this.parseExecutor = Objects.requireNonNull(options.parseExecutor, "parseExecutor");
         this.beforePublish = Objects.requireNonNull(options.beforePublish, "beforePublish");
         this.maxBodyBytes = options.maxBodyBytes;
         this.transport = options.transport != null ? options.transport : httpTransport(options.deadline);
@@ -118,12 +124,11 @@ final class RegisteredJwks {
     private MockPayer.HttpError rejected(String message) { return rejected.apply(message); }
 
     void verify(SignedJWT jwt, String issuer, String keyId) {
-        JWKSet cached = jwksCache.get(issuer);
-        JWK key = cached == null ? null : cached.getKeyByKeyId(keyId);
-        if (key == null) {
-            // Not fetched yet, or the client may have rotated keys since we cached its JWKS.
-            key = fetchShared(issuer).getKeyByKeyId(keyId);
+        IssuerKeys state = issuers.get(issuer);
+        if (state == null) {
+            throw rejected("No JWKS URL is registered for iss '" + issuer + "'");
         }
+        JWK key = lookup(state, keyId);
         if (!(key instanceof AsymmetricJWK asymmetric)) {
             throw rejected("No public key with kid '" + keyId + "' in the JWKS for iss '" + issuer + "'");
         }
@@ -138,84 +143,172 @@ final class RegisteredJwks {
 
     /** The kids in the issuer's cached key set, in order; empty when none is cached. */
     List<String> cachedKeyIds(String issuer) {
-        JWKSet cached = jwksCache.get(issuer);
-        return cached == null ? List.of() : cached.getKeys().stream().map(JWK::getKeyID).toList();
+        IssuerKeys state = issuers.get(issuer);
+        synchronized (state) {
+            return state.keys == null ? List.of() : state.keys.getKeys().stream().map(JWK::getKeyID).toList();
+        }
     }
 
-    /** Joins the issuer's in-flight fetch, or starts one, and waits for it no longer than the fetch deadline. */
-    private JWKSet fetchShared(String issuer) {
-        CompletableFuture<JWKSet> started = new CompletableFuture<>();
-        CompletableFuture<JWKSet> fetch = inFlight.putIfAbsent(issuer, started);
-        if (fetch == null) {
-            fetch = started;
-            started.whenComplete((jwks, failure) -> inFlight.remove(issuer, started));
-            try {
-                startFetch(issuer, started);
-            } catch (RuntimeException e) {
-                // A request that cannot even be sent must not leave a fetch for later callers to wait on.
-                started.completeExceptionally(e);
+    /** The key from the cached set, or else from the issuer's fetch in flight, joined or started here. */
+    private JWK lookup(IssuerKeys state, String keyId) {
+        Fetch fetch;
+        boolean start = false;
+        synchronized (state) {
+            JWK cached = state.keys == null ? null : state.keys.getKeyByKeyId(keyId);
+            if (cached != null) {
+                return cached;
+            }
+            // Not fetched yet, or the client may have rotated keys since we cached its JWKS.
+            fetch = state.current;
+            if (fetch == null) {
+                fetch = new Fetch(nanoClock.getAsLong() + fetchDeadline.toNanos());
+                state.current = fetch;
+                start = true;
             }
         }
+        if (start) {
+            startFetch(state, fetch);
+        }
+        return await(state, fetch).getKeyByKeyId(keyId);
+    }
+
+    /** Waits for the fetch until its deadline, which is fixed when the fetch starts: a late joiner gets the time left. */
+    private JWKSet await(IssuerKeys state, Fetch fetch) {
         try {
-            return fetch.get(fetchDeadline.toNanos(), TimeUnit.NANOSECONDS);
+            return fetch.result.get(Math.max(0, fetch.deadlineAt - nanoClock.getAsLong()), TimeUnit.NANOSECONDS);
         } catch (ExecutionException e) {
-            if (e.getCause() instanceof MockPayer.HttpError error) {
-                throw error;
-            }
-            throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + jwksUrls.get(issuer) + ": "
-                    + e.getCause().getMessage());
+            throw e.getCause() instanceof MockPayer.HttpError error ? error : fetchFailed(state, e.getCause());
         } catch (TimeoutException e) {
-            throw timedOut(issuer);
+            expire(state, fetch);
+            throw timedOut(state);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw rejected("Interrupted fetching JWKS for iss '" + issuer + "'");
+            throw rejected("Interrupted fetching JWKS for iss '" + state.issuer + "'");
         }
     }
 
     /**
-     * Sends the request and completes {@code result} with the parsed key set, caching it first. At the deadline the
-     * exchange is cancelled and {@code result} fails, whether the response is still on its headers or its body.
+     * Sends the request and arms the deadline. The response is parsed on the parse executor, never on a caller's
+     * thread, even when the exchange has already completed by the time it is registered here.
      */
-    private void startFetch(String issuer, CompletableFuture<JWKSet> result) {
-        URI url = jwksUrls.get(issuer);
-        CompletableFuture<Fetched> exchange = transport.send(url, fetchDeadline, maxBodyBytes);
-        scheduler.schedule(fetchDeadline, () -> {
-            if (result.completeExceptionally(timedOut(issuer))) {
-                exchange.cancel(true);
-            }
-        });
-        exchange.whenComplete((response, failure) -> {
-            try {
-                result.complete(parse(issuer, url, response, failure));
-            } catch (RuntimeException e) {
-                result.completeExceptionally(e);
-            }
-        });
+    private void startFetch(IssuerKeys state, Fetch fetch) {
+        try {
+            CompletableFuture<Fetched> exchange = transport.send(state.url, fetchDeadline, maxBodyBytes);
+            fetch.exchange = exchange;
+            scheduler.schedule(fetchDeadline, () -> expire(state, fetch));
+            exchange.whenComplete((response, failure) -> {
+                try {
+                    parseExecutor.execute(() -> finish(state, fetch, response, failure));
+                } catch (RejectedExecutionException e) {
+                    settle(state, fetch, null, rejected(prefix(state) + "too many key sets waiting to be parsed"));
+                }
+            });
+        } catch (RuntimeException e) {
+            // A request that cannot even be sent must not leave a fetch for later callers to wait on.
+            settle(state, fetch, null, fetchFailed(state, e));
+        }
     }
 
-    private JWKSet parse(String issuer, URI url, Fetched response, Throwable failure) {
+    /** Parses the response, which has no side effects, then offers the result for publication. */
+    private void finish(IssuerKeys state, Fetch fetch, Fetched response, Throwable failure) {
+        JWKSet parsed = null;
+        MockPayer.HttpError error = null;
+        try {
+            parsed = parse(state, response, failure);
+            beforePublish.accept(state.issuer);
+        } catch (MockPayer.HttpError e) {
+            error = e;
+        }
+        settle(state, fetch, parsed, error);
+    }
+
+    /** At the deadline the fetch fails, unless it already settled, and its exchange is abandoned. */
+    private void expire(IssuerKeys state, Fetch fetch) {
+        settle(state, fetch, null, timedOut(state));
+        CompletableFuture<Fetched> exchange = fetch.exchange;
+        if (exchange != null && !exchange.isDone()) {
+            exchange.cancel(true);
+        }
+    }
+
+    /**
+     * Decides a fetch exactly once. It publishes only while it is still the issuer's current fetch and before its
+     * deadline, both checked in the one step that writes the cache. The set is cached before any waiter wakes.
+     */
+    private void settle(IssuerKeys state, Fetch fetch, JWKSet parsed, MockPayer.HttpError failure) {
+        MockPayer.HttpError error = failure;
+        synchronized (state) {
+            if (state.current != fetch) {
+                return;
+            }
+            state.current = null;
+            if (error == null && nanoClock.getAsLong() - fetch.deadlineAt >= 0) {
+                error = timedOut(state);
+            }
+            if (error == null) {
+                state.keys = parsed;
+            }
+        }
+        if (error == null) {
+            fetch.result.complete(parsed);
+        } else {
+            fetch.result.completeExceptionally(error);
+        }
+    }
+
+    private JWKSet parse(IssuerKeys state, Fetched response, Throwable failure) {
         if (failure != null) {
-            Throwable cause = failure instanceof CompletionException && failure.getCause() != null
-                    ? failure.getCause() : failure;
-            throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url + ": " + cause.getMessage());
+            throw fetchFailed(state, failure instanceof CompletionException && failure.getCause() != null
+                    ? failure.getCause() : failure);
         }
         if (response.status() != 200) {
-            throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url
-                    + ": HTTP " + response.status());
+            throw rejected(prefix(state) + "HTTP " + response.status());
         }
         try {
-            JWKSet jwks = JWKSet.parse(response.body());
-            beforePublish.accept(issuer);
-            jwksCache.put(issuer, jwks);
-            return jwks;
+            return JWKSet.parse(response.body());
         } catch (ParseException e) {
-            throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url + ": " + e.getMessage());
+            throw fetchFailed(state, e);
         }
     }
 
-    private MockPayer.HttpError timedOut(String issuer) {
-        return rejected("Could not fetch JWKS for iss '" + issuer + "' from " + jwksUrls.get(issuer)
-                + ": no complete response within " + fetchDeadline.toMillis() + " ms");
+    private static String prefix(IssuerKeys state) {
+        return "Could not fetch JWKS for iss '" + state.issuer + "' from " + state.url + ": ";
+    }
+
+    private MockPayer.HttpError fetchFailed(IssuerKeys state, Throwable cause) {
+        return rejected(prefix(state) + cause.getMessage());
+    }
+
+    private MockPayer.HttpError timedOut(IssuerKeys state) {
+        return rejected(prefix(state) + "no complete response within " + fetchDeadline.toMillis() + " ms");
+    }
+
+    /** One fetch: its deadline, fixed when it starts, and the result every caller waiting on it shares. */
+    private static final class Fetch {
+        final long deadlineAt;
+        final CompletableFuture<JWKSet> result = new CompletableFuture<>();
+        volatile CompletableFuture<Fetched> exchange;
+
+        Fetch(long deadlineAt) {
+            this.deadlineAt = deadlineAt;
+        }
+    }
+
+    /**
+     * One issuer's cached key set and its fetch in flight. The fields are guarded by this object's monitor, held only
+     * to read or change them, never across a request or a wait.
+     */
+    private static final class IssuerKeys {
+        final String issuer;
+        final URI url;
+        JWKSet keys;
+        /** The issuer's current fetch: the only one that may publish, and only before its deadline. */
+        Fetch current;
+
+        IssuerKeys(String issuer, URI url) {
+            this.issuer = issuer;
+            this.url = url;
+        }
     }
 
     /**
