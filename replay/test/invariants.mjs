@@ -82,6 +82,13 @@ const MAX_LEAKS = 64;
 /** The whitespace characters the JVM's regex \s reads, for use in a character class. */
 const WS = ' \\t\\n\\x0B\\f\\r';
 
+/**
+ * Every character read as a separator between a member name's closing quote and its colon, as the body of a character
+ * class for a regex with the u flag: whitespace, every Unicode space separator, every format character and every
+ * control character. Each reads there as a space does.
+ */
+const KEY_SEPARATOR = String.raw`\s\p{Z}\p{Cf}\p{Cc}`;
+
 /** Whitespace that ends a value, as the JVM's Character.isWhitespace reads it. */
 const VALUE_SPACE = ' \\t\\n\\x0B\\f\\r\\x1C-\\x1F\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000';
 
@@ -205,7 +212,7 @@ function nestingDepth(text) {
 function spellsAMember(name) {
   if (!name.includes('"') && !name.includes('\\')) return false;
   const { passes, more } = decodings(name);
-  return more || passes.some(pass => /"[ \t\r\n]*:/.test(pass));
+  return more || passes.some(pass => new RegExp(`"[${KEY_SEPARATOR}]*:`, 'u').test(pass));
 }
 
 /** Whether a string holds the letters kty at any decoding of its escapes. */
@@ -466,10 +473,11 @@ function ownStructure(value) {
  * A JWK private member's quoted name and its colon, where a member starts: after a brace or a comma, which the match
  * starts at, so each stretch of whitespace is read once.
  */
-const PRIVATE_MEMBER = new RegExp(`[{,][${WS}]*"(?:${[...JWK_PRIVATE_MEMBERS].join('|')})"[${WS}]*:[${WS}]*`, 'g');
+const PRIVATE_MEMBER = new RegExp(
+  `[{,][${WS}]*"(?:${[...JWK_PRIVATE_MEMBERS].join('|')})"[${KEY_SEPARATOR}]*:[${WS}]*`, 'gu');
 
-/** A kty member's quoted name and its colon, anywhere. */
-const KTY_MEMBER = new RegExp(`"kty"[${WS}]*:`, 'g');
+/** A kty member's quoted name and its colon, anywhere, with any {@link KEY_SEPARATOR} character between. */
+const KTY_MEMBER = new RegExp(`"kty"[${KEY_SEPARATOR}]*:`, 'gu');
 
 /** Whether the value at `at` in a decoding is the mask or null, up to where a value ends or its string's own quote closes. */
 function isMaskedInDecoding(pass, at) {
@@ -652,13 +660,14 @@ const HEADER_LINE = new RegExp(String.raw`(?:^|(?<=[\n\r\u0085\u2028\u2029]))[ \
 /**
  * A quoted member name (2) and its colon; (1) is its quote, a plain one or, in JSON held in a JSON string, an escaped
  * one. A secret name holds only letters, _ and -, each also as a \u escape; the whitespace around the colon may be an
- * escaped line break or tab.
+ * escaped line break or tab, and between the name and the colon any {@link KEY_SEPARATOR} character.
  */
 const MEMBER_SPACE = String.raw`(?:[${WS}]|\\[nrt])*`;
-const MEMBER_NAME = new RegExp(String.raw`(\\?")((?:[A-Za-z\u212A_-]|\\{1,2}u[0-9A-Fa-f]{4})+)\1${MEMBER_SPACE}:${MEMBER_SPACE}`, 'g');
+const NAME_TO_COLON = String.raw`(?:[${KEY_SEPARATOR}]|\\[nrt])*`;
+const MEMBER_NAME = new RegExp(String.raw`(\\?")((?:[A-Za-z\u212A_-]|\\{1,2}u[0-9A-Fa-f]{4})+)\1${NAME_TO_COLON}:${MEMBER_SPACE}`, 'gu');
 
 /** Whitespace as the loose-key rule reads it: the one policy for recognizing a loosely spelled key and for judging it. */
-const LOOSE_SPACE = String.raw`[\s\p{Z}\u0085]`;
+const LOOSE_SPACE = `[${KEY_SEPARATOR}]`;
 
 /** What may lie between a name and its key separator, and between that and its value: quotes, whitespace and escapes. */
 const GAP = String.raw`(?:${LOOSE_SPACE}|["']|\\+(?:u[0-9A-Fa-f]{4}|[A-Za-z"]))*`;

@@ -1940,6 +1940,134 @@ class RedactorTest {
     }
 
     @Test
+    void readsEverySeparatorClassCharacterBeforeAMembersColonForSecretFieldsAndJwkPrivateMembersAndWritesTheGrid()
+            throws Exception {
+        // Between a member's closing quote and its colon, every character of the separator class reads as a space does:
+        // Java's whitespace, every space separator, NEL, every format character and every control character, generated
+        // from their Unicode categories so the whole class is covered. A generic secret field's value and a JWK private
+        // member's value are masked with any of them there, spelled raw or, inside a JSON string, as unicode escapes, at
+        // JSON-in-string levels 0 to 2, braced or after prose, and with the same character between the JWK's kty name
+        // and its colon too. Each text goes through redact and through redactTree, as a string and as a map value. A
+        // sample of the texts (every character, the names in turn) and their outputs must match the committed
+        // scanner-grids/member-separator-class-grid.json.gz, where replay/test/leaks.test.mjs checks that the check
+        // flags every input and accepts every output.
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            int type = Character.getType(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85 || type == Character.FORMAT
+                    || type == Character.CONTROL) {
+                separators.add(c);
+            }
+        }
+        assertEquals(254, separators.size());
+        String value = "c0ntr0lS3p";
+        List<String> generic = List.of("password", "client_secret", "access_token", "api_key", "apiKey");
+        List<String> jwkPrivate = List.of("d", "p", "q", "dp", "dq", "qi", "oth", "k");
+        // Each shape: index 0 a generic field, 1 to 3 a JWK private member with kty before it (plainly or with the
+        // separator too) or after it.
+        List<List<String>> shapes = new ArrayList<>();
+        for (String name : generic) {
+            shapes.add(List.of("0", "{\"" + name + "\"@SEP@:\"" + value + "\"}"));
+        }
+        for (String name : jwkPrivate) {
+            String kty = name.equals("k") ? "oct" : "RSA";
+            String extra = name.equals("k") ? "" : "\"n\":\"bW9k\",";
+            shapes.add(List.of("1", "{\"kty\":\"" + kty + "\"," + extra + "\"" + name + "\"@SEP@:\"" + value + "\"}"));
+            shapes.add(List.of("2", "{\"kty\"@SEP@:\"" + kty + "\"," + extra + "\"" + name + "\"@SEP@:\"" + value + "\"}"));
+            shapes.add(List.of("3", "{\"" + name + "\"@SEP@:\"" + value + "\"," + extra + "\"kty\":\"" + kty + "\"}"));
+        }
+        List<String[]> pairs = new ArrayList<>();
+        List<String> wrong = new ArrayList<>();
+        int[] turn = new int[4];
+        int texts = 0;
+        for (int separator : separators) {
+            // The grid takes one shape of each kind per character, the names in turn.
+            List<String> sampled = new ArrayList<>();
+            for (int kind = 0; kind < 4; kind++) {
+                String k = String.valueOf(kind);
+                List<String> ofKind = shapes.stream().filter(s -> s.get(0).equals(k)).map(s -> s.get(1)).toList();
+                sampled.add(ofKind.get(turn[kind]++ % ofKind.size()));
+            }
+            for (List<String> shape : shapes) {
+                String field = shape.get(1);
+                for (int level = 0; level <= 2; level++) {
+                    for (String prose : List.of("", "the payer sent ")) {
+                        for (boolean escaped : level == 0 ? List.of(false) : List.of(false, true)) {
+                            String spelled = escaped ? escapedAtLevel(separator, level)
+                                    : new String(Character.toChars(separator));
+                            String in = prose + atLevel(field, level).replace("@SEP@", spelled);
+                            texts++;
+                            String out = Redactor.redact(in);
+                            boolean kept = out.contains(value)
+                                    || String.valueOf(Redactor.redactTree(in)).contains(value)
+                                    || String.valueOf(Redactor.redactTree(Map.of("body", in))).contains(value);
+                            if (kept) {
+                                wrong.add(String.format("U+%04X level %d: %s", separator, level, in));
+                            }
+                            if (sampled.contains(field)) {
+                                pairs.add(new String[] {in, out});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(254 * shapes.size() * 10, texts);
+        int total = texts;
+        assertEquals(List.of(), wrong, () -> wrong.size() + " of " + total + " texts keep the value, first: "
+                + wrong.subList(0, Math.min(5, wrong.size())));
+        assertEquals(254 * 4 * 10, pairs.size());
+        assertScannerGrid("member-separator-class-grid", pairs);
+    }
+
+    @Test
+    void masksAJwkWhoseMemberNameSpellsAMemberBoundaryWithAnySeparatorClassCharacterAndWritesTheGrid()
+            throws Exception {
+        // A JWK member name that a decoding reads as a quote, a separator and a colon is read as more than one member,
+        // so which part a private value belongs to is not established and the text is masked whole, with every
+        // character of the separator class there as with a space (generated from the Unicode categories). The name
+        // spells the character as a unicode escape: in a JSON text, in JSON held in a JSON string, and as the decoded
+        // name of a member of a tree. The outputs must match the committed
+        // scanner-grids/member-boundary-name-grid.json.gz, where replay/test/leaks.test.mjs checks that the check flags
+        // every input and accepts every output.
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            int type = Character.getType(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85 || type == Character.FORMAT
+                    || type == Character.CONTROL) {
+                separators.add(c);
+            }
+        }
+        assertEquals(254, separators.size());
+        List<String[]> pairs = new ArrayList<>();
+        List<String> kept = new ArrayList<>();
+        for (int separator : separators) {
+            String escaped = escapedAtLevel(separator, 1);
+            String text = "{\"kty\":\"RSA\",\"label\\\"" + escaped + ":\":\"public\"}";
+            for (String in : List.of(text, atLevel(text, 1))) {
+                String out = Redactor.redact(in);
+                pairs.add(new String[] {in, out});
+                if (out.contains("public")) {
+                    kept.add(in);
+                }
+            }
+            Map<String, Object> tree = new LinkedHashMap<>();
+            tree.put("kty", "RSA");
+            tree.put("label\"" + new String(Character.toChars(separator)) + ":", "public");
+            String in = JSON.writeValueAsString(tree);
+            String out = JSON.writeValueAsString(Redactor.redactTree(tree));
+            pairs.add(new String[] {in, out});
+            if (out.contains("public")) {
+                kept.add("tree " + in);
+            }
+        }
+        assertEquals(List.of(), kept, () -> kept.size() + " of " + pairs.size() + " inputs keep the value, first: "
+                + kept.subList(0, Math.min(5, kept.size())));
+        assertEquals(254 * 3, pairs.size());
+        assertScannerGrid("member-boundary-name-grid", pairs);
+    }
+
+    @Test
     void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
         // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
         // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is

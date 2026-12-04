@@ -1182,8 +1182,12 @@ final class JsonRedaction {
         }
     }
 
-    /** A quote that a colon follows: where a decoding of a name reads one member's name ending and its value starting. */
-    private static final java.util.regex.Pattern MEMBER_BOUNDARY = java.util.regex.Pattern.compile("\"[ \\t\\r\\n]*:");
+    /**
+     * A quote that a colon follows, with any {@link Redactor#SEPARATOR_CHARACTERS} between: where a decoding of a name
+     * reads one member's name ending and its value starting.
+     */
+    private static final java.util.regex.Pattern MEMBER_BOUNDARY = java.util.regex.Pattern.compile(
+            "\"[" + Redactor.SEPARATOR_CHARACTERS + "]*:");
 
     /**
      * Whether a member name, or a decoding of its JSON escapes one level at a time ({@link #unescaped}), holds a quote that
