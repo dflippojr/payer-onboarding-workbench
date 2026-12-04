@@ -351,7 +351,13 @@ final class RegisteredJwks {
     }
 
     private MockPayer.HttpError fetchFailed(IssuerKeys state, Throwable cause) {
-        return rejected(prefix(state) + cause.getMessage());
+        return rejected(prefix(state) + reason(cause));
+    }
+
+    /** The cause's message, or its class name when it has none. */
+    private static String reason(Throwable cause) {
+        String message = cause.getMessage();
+        return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
     }
 
     private MockPayer.HttpError timedOut(IssuerKeys state) {
