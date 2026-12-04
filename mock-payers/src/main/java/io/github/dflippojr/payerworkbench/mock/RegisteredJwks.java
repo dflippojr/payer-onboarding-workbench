@@ -5,11 +5,16 @@ import com.nimbusds.jose.crypto.factories.DefaultJWSVerifierFactory;
 import com.nimbusds.jose.jwk.AsymmetricJWK;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.SignedJWT;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
 import java.time.Duration;
 import java.util.HashMap;
@@ -20,7 +25,9 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -45,6 +52,8 @@ final class RegisteredJwks {
     static final int MAX_KEYS = 64;
     /** Largest key accepted, in bits (an RSA modulus, an EC curve). */
     static final int MAX_KEY_BITS = 8192;
+    /** Largest RSA public exponent accepted, in bits; real keys use 17 (65537) or fewer. */
+    static final int MAX_EXPONENT_BITS = 64;
 
     /** Parses fetched key sets off the callers' threads; small and bounded, its threads never keep the JVM alive. */
     private static final Executor SHARED_PARSE_EXECUTOR = parseExecutor();
@@ -101,6 +110,8 @@ final class RegisteredJwks {
     private final Transport transport;
     private final Consumer<String> beforePublish;
     private final int maxBodyBytes;
+    private final int maxKeys;
+    private final int maxKeyBits;
     private final Function<String, MockPayer.HttpError> rejected;
 
     RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected) {
@@ -118,6 +129,8 @@ final class RegisteredJwks {
         this.parseExecutor = Objects.requireNonNull(options.parseExecutor, "parseExecutor");
         this.beforePublish = Objects.requireNonNull(options.beforePublish, "beforePublish");
         this.maxBodyBytes = options.maxBodyBytes;
+        this.maxKeys = options.maxKeys;
+        this.maxKeyBits = options.maxKeyBits;
         this.transport = options.transport != null ? options.transport : httpTransport(options.deadline);
     }
 
@@ -264,11 +277,30 @@ final class RegisteredJwks {
         if (response.status() != 200) {
             throw rejected(prefix(state) + "HTTP " + response.status());
         }
+        JWKSet jwks;
         try {
-            return JWKSet.parse(response.body());
+            jwks = JWKSet.parse(response.body());
         } catch (ParseException e) {
             throw fetchFailed(state, e);
         }
+        List<JWK> keys = jwks.getKeys();
+        if (keys.size() > maxKeys) {
+            throw rejected(prefix(state) + "the JWK Set has " + keys.size() + " keys, more than " + maxKeys);
+        }
+        for (JWK key : keys) {
+            if (key.size() > maxKeyBits) {
+                throw rejected(prefix(state) + "key '" + key.getKeyID() + "' is " + key.size() + " bits, more than "
+                        + maxKeyBits);
+            }
+            if (key instanceof RSAKey rsa) {
+                int exponentBits = rsa.getPublicExponent().decodeToBigInteger().bitLength();
+                if (exponentBits > MAX_EXPONENT_BITS) {
+                    throw rejected(prefix(state) + "key '" + key.getKeyID() + "' has a " + exponentBits
+                            + "-bit public exponent, more than " + MAX_EXPONENT_BITS);
+                }
+            }
+        }
+        return jwks;
     }
 
     private static String prefix(IssuerKeys state) {
@@ -312,14 +344,18 @@ final class RegisteredJwks {
     }
 
     /**
-     * Sends with the JDK client. Cancelling the returned future cancels the exchange itself, so a response still
-     * streaming its body is abandoned too.
+     * Sends with the JDK client. A 200 body is read only up to {@code maxBodyBytes}; any other status's body is
+     * discarded unread. Cancelling the returned future cancels the exchange itself, so a response still streaming its
+     * body is abandoned too.
      */
     private static Transport httpTransport(Duration connectTimeout) {
         HttpClient client = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
         return (url, timeout, maxBodyBytes) -> {
             CompletableFuture<HttpResponse<String>> exchange = client.sendAsync(
-                    HttpRequest.newBuilder(url).timeout(timeout).GET().build(), HttpResponse.BodyHandlers.ofString());
+                    HttpRequest.newBuilder(url).timeout(timeout).GET().build(),
+                    info -> info.statusCode() == 200
+                            ? new CappedBody(maxBodyBytes, info.headers().firstValueAsLong("Content-Length").orElse(-1))
+                            : HttpResponse.BodySubscribers.replacing(null));
             CompletableFuture<Fetched> fetched = exchange.thenApply(r -> new Fetched(r.statusCode(), r.body()));
             fetched.whenComplete((response, failure) -> {
                 if (failure instanceof CancellationException) {
@@ -328,6 +364,70 @@ final class RegisteredJwks {
             });
             return fetched;
         };
+    }
+
+    /**
+     * Collects a body of at most {@code cap} bytes. A declared length over the cap fails before any of the body is
+     * read; otherwise the bytes are counted as they arrive, chunked or not, and the read is cancelled as soon as the
+     * count passes the cap.
+     */
+    static final class CappedBody implements HttpResponse.BodySubscriber<String> {
+        private final int cap;
+        private final long declaredLength;
+        private final CompletableFuture<String> body = new CompletableFuture<>();
+        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        private Flow.Subscription subscription;
+
+        CappedBody(int cap, long declaredLength) {
+            this.cap = cap;
+            this.declaredLength = declaredLength;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            if (declaredLength > cap) {
+                tooLarge();
+            } else {
+                subscription.request(Long.MAX_VALUE);
+            }
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items) {
+            for (ByteBuffer item : items) {
+                if (body.isDone()) {
+                    return;
+                }
+                if (item.remaining() > cap - bytes.size()) {
+                    tooLarge();
+                    return;
+                }
+                byte[] chunk = new byte[item.remaining()];
+                item.get(chunk);
+                bytes.writeBytes(chunk);
+            }
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            body.completeExceptionally(throwable);
+        }
+
+        @Override
+        public void onComplete() {
+            body.complete(bytes.toString(StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public CompletionStage<String> getBody() {
+            return body;
+        }
+
+        private void tooLarge() {
+            subscription.cancel();
+            body.completeExceptionally(new IOException("response body is larger than " + cap + " bytes"));
+        }
     }
 
     private static Executor parseExecutor() {
