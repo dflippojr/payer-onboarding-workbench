@@ -4,15 +4,17 @@
 //   node scripts/vendor-into-site.mjs --check <site>/public/workbench         exit 0 current, 1 stale, 2 could not tell
 // Vendoring overwrites the bundle's files in the target and drops recorded runs the new bundle
 // no longer has (runs/*.json); nothing else in the target is touched.
+// It refuses, before changing anything, a target whose paths resolve (through symlinks or
+// junctions) outside the target or into the bundle.
 // The published bundle is the rolling replay-bundle pre-release that publish-replay-bundle.yml
 // replaces after every green CI run on main. WORKBENCH_RELEASE_URL and WORKBENCH_API_URL point
 // the release modes elsewhere (the tests use a local server); GITHUB_TOKEN, when set, is sent to
 // the GitHub API only. This script needs nothing but Node 22+ and tar, so a website repository
 // can run a copy of it without building this project.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import nodePath, { isAbsolute, join, relative, resolve } from 'node:path';
+import nodePath, { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
@@ -28,7 +30,64 @@ export function insidePath(child, parent, path = nodePath) {
 }
 const inside = (child, parent) => insidePath(child, parent);
 
-/** Copies every file under dist into target, after removing the target's runs/*.json. Returns the file count. */
+/** The path's real location: links (and Windows junctions) are followed in the part that exists; the rest is appended. */
+function realLocation(path) {
+  const missing = [];
+  for (let p = resolve(path); ; p = dirname(p)) {
+    if (existsSync(p)) return join(realpathSync.native(p), ...missing);
+    try {
+      lstatSync(p);
+    } catch {
+      if (dirname(p) === p) return resolve(path);
+      missing.unshift(basename(p));
+      continue;
+    }
+    throw new Error(`Refusing ${path}: ${p} is a link to nothing, so where it leads cannot be told.`);
+  }
+}
+
+/**
+ * Checks, before anything is changed, every destination path vendoring will remove or write
+ * through: the destination itself, its runs folder and stale runs, and each folder and file on
+ * the way to every copied file. Each must resolve inside the destination and outside the bundle.
+ */
+function checkDestination(dist, target, files, staleRuns) {
+  const realDist = realpathSync.native(dist);
+  const realTarget = realLocation(target);
+  const refuse = why => {
+    throw new Error(`Refusing to vendor into ${target}: ${why}. Pick a plain folder outside the bundle that does not contain this repository.`);
+  };
+  if (insidePath(realTarget, realDist) || insidePath(realpathSync.native(root), realTarget)) {
+    refuse(`it resolves to ${realTarget}, inside the bundle or around this repository`);
+  }
+  const paths = new Set([join(target, 'runs'), ...staleRuns.map(name => join(target, 'runs', name))]);
+  for (const file of files) {
+    const parts = file.split(sep);
+    for (let i = 1; i <= parts.length; i++) paths.add(join(target, ...parts.slice(0, i)));
+  }
+  for (const path of paths) {
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch {
+      continue; // not there yet: vendoring creates it inside a folder already checked
+    }
+    let real;
+    try {
+      real = realpathSync.native(path);
+    } catch {
+      refuse(`${path} is a link to nothing`);
+    }
+    if (!insidePath(real, realTarget)) refuse(`${path} resolves outside the destination, to ${real}`);
+    if (insidePath(real, realDist)) refuse(`${path} resolves into the bundle, to ${real}`);
+    if (!entry.isSymbolicLink() && !entry.isDirectory() && !entry.isFile()) refuse(`${path} is neither a file nor a folder`);
+  }
+}
+
+/**
+ * Copies every file under dist into target, after removing the target's runs/*.json. Returns the
+ * file count. Refuses, before changing anything, a target whose paths resolve outside it or into dist.
+ */
 export function vendor(dist, target) {
   if (!existsSync(join(dist, 'manifest.json'))) throw new Error(`No bundle in ${dist}: it has no manifest.json.`);
   if (inside(target, dist) || inside(root, target)) {
@@ -48,11 +107,11 @@ export function vendor(dist, target) {
     }
   })(dist);
   const runsDir = join(target, 'runs');
-  if (existsSync(runsDir)) {
-    for (const name of readdirSync(runsDir).filter(n => n.endsWith('.json'))) {
-      rmSync(join(runsDir, name));
-    }
-  }
+  const staleRuns = existsSync(runsDir) && statSync(runsDir).isDirectory()
+    ? readdirSync(runsDir).filter(n => n.endsWith('.json'))
+    : [];
+  checkDestination(dist, target, files, staleRuns);
+  for (const name of staleRuns) rmSync(join(runsDir, name));
   for (const file of files) {
     mkdirSync(resolve(target, file, '..'), { recursive: true });
     copyFileSync(join(dist, file), join(target, file));
