@@ -50,6 +50,8 @@ final class JwksFetchControls implements AutoCloseable {
     private final Map<String, KeyPair> published = new LinkedHashMap<>();
     /** When set, every request is answered at once with the published keys (an already-completed exchange). */
     volatile boolean autoReply;
+    /** The status of those immediate answers. */
+    volatile int autoStatus = 200;
 
     RegisteredJwks.Options options(Duration deadline) {
         return new RegisteredJwks.Options()
@@ -60,7 +62,7 @@ final class JwksFetchControls implements AutoCloseable {
                 .transport((url, timeout, maxBodyBytes) -> {
                     sends.incrementAndGet();
                     if (autoReply) {
-                        return CompletableFuture.completedFuture(new RegisteredJwks.Fetched(200, json()));
+                        return CompletableFuture.completedFuture(new RegisteredJwks.Fetched(autoStatus, json()));
                     }
                     // A response already on its way: cancelling it is recorded, but it can still arrive.
                     CompletableFuture<RegisteredJwks.Fetched> exchange = new CompletableFuture<>() {
