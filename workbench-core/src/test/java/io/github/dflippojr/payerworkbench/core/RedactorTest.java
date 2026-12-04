@@ -2021,6 +2021,53 @@ class RedactorTest {
     }
 
     @Test
+    void masksAJwkWhoseMemberNameSpellsAMemberBoundaryWithAnySeparatorClassCharacterAndWritesTheGrid()
+            throws Exception {
+        // A JWK member name that a decoding reads as a quote, a separator and a colon is read as more than one member,
+        // so which part a private value belongs to is not established and the text is masked whole, with every
+        // character of the separator class there as with a space (generated from the Unicode categories). The name
+        // spells the character as a unicode escape: in a JSON text, in JSON held in a JSON string, and as the decoded
+        // name of a member of a tree. The outputs must match the committed
+        // scanner-grids/member-boundary-name-grid.json.gz, where replay/test/leaks.test.mjs checks that the check flags
+        // every input and accepts every output.
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            int type = Character.getType(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85 || type == Character.FORMAT
+                    || type == Character.CONTROL) {
+                separators.add(c);
+            }
+        }
+        assertEquals(254, separators.size());
+        List<String[]> pairs = new ArrayList<>();
+        List<String> kept = new ArrayList<>();
+        for (int separator : separators) {
+            String escaped = escapedAtLevel(separator, 1);
+            String text = "{\"kty\":\"RSA\",\"label\\\"" + escaped + ":\":\"public\"}";
+            for (String in : List.of(text, atLevel(text, 1))) {
+                String out = Redactor.redact(in);
+                pairs.add(new String[] {in, out});
+                if (out.contains("public")) {
+                    kept.add(in);
+                }
+            }
+            Map<String, Object> tree = new LinkedHashMap<>();
+            tree.put("kty", "RSA");
+            tree.put("label\"" + new String(Character.toChars(separator)) + ":", "public");
+            String in = JSON.writeValueAsString(tree);
+            String out = JSON.writeValueAsString(Redactor.redactTree(tree));
+            pairs.add(new String[] {in, out});
+            if (out.contains("public")) {
+                kept.add("tree " + in);
+            }
+        }
+        assertEquals(List.of(), kept, () -> kept.size() + " of " + pairs.size() + " inputs keep the value, first: "
+                + kept.subList(0, Math.min(5, kept.size())));
+        assertEquals(254 * 3, pairs.size());
+        assertScannerGrid("member-boundary-name-grid", pairs);
+    }
+
+    @Test
     void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
         // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
         // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is

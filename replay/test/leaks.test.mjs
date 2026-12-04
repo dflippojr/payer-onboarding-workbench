@@ -1193,7 +1193,7 @@ const SEPARATOR_CLASS_GRIDS = {
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
   assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
-    ...NOT_CURRENT_OUTPUTS].sort());
+    'member-boundary-name-grid', ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1426,4 +1426,106 @@ test('reads long hostile texts in work that grows with their length, not its squ
     if (elapsed > 10_000) slow.push(`${shape}: ${Math.round(elapsed)} ms`);
   }
   assert.deepEqual(slow, []);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One separator class between a member name's closing quote and its colon, in the Redactor and in the check alike.
+
+const CORE = '../../workbench-core/src/main/java/io/github/dflippojr/payerworkbench/core/';
+
+/** The characters of the separator class, generated from their Unicode categories. */
+function separatorClass() {
+  const separators = [];
+  for (let c = 0; c <= 0x10FFFF; c++) {
+    if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(c);
+  }
+  return separators;
+}
+
+/** `c` as JSON unicode escapes, one per UTF-16 unit. */
+const unicodeEscaped = c => String.fromCodePoint(c).split('')
+  .map(unit => `\\u${unit.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join('');
+
+/**
+ * Where a source builds a quantified whitespace run (a character class, \s, or a constant that holds one) right before
+ * a colon from anything but the shared separator class: SEPARATOR_CHARACTERS in the Redactor, KEY_SEPARATOR in the
+ * check, or a constant built from it. Java string concatenation and template substitutions are joined first, keeping
+ * line numbers.
+ */
+function handWrittenBoundarySpaces(file) {
+  const keepLines = text => text.replace(/[^\n]/g, '');
+  const src = readFileSync(here(file), 'utf8')
+    .replace(/"\s*\+\s*"/g, m => keepLines(m))
+    .replace(/\+\s*([A-Z_]+)\s*\+\s*"/g, (m, id) => `+ "{${id}}${keepLines(m)}`)
+    .replace(/"\s*\+\s*([\w.]+(?:\([^()]*\))?)\s*\+\s*"/g, (m, id) => `{${id}}${keepLines(m)}`)
+    .replace(/\$\{(\w+)\}/g, '{$1}');
+  const shared = /SEPARATOR_CHARACTERS|KEY_SEPARATOR/;
+  const space = /\\\\s|\\s|\[ \\\\?t|\{WS\}|\\\\t|\\t/;
+  const definitions = new Map([...src.matchAll(/(?:String|const)\s+(\w+)\s*=([^;]*);/g)].map(m => [m[1], m[2]]));
+  const usesShared = (id, seen = new Set()) => {
+    const definition = definitions.get(id) ?? '';
+    if (shared.test(definition)) return true;
+    seen.add(id);
+    return [...definition.matchAll(/\{(\w+)\}|\b([A-Z][A-Z_]{2,})\b/g)].map(m => m[1] ?? m[2])
+      .some(other => definitions.has(other) && !seen.has(other) && usesShared(other, seen));
+  };
+  const found = [];
+  const boundary = /(\[(?:\\.|[^\]\\\n'])*\]|\\\\s|\\s|\(\?:(?:\\.|[^()\\\n])*\))[*+]+:|\{(\w+)\}[*+]*:/g;
+  for (const m of src.matchAll(boundary)) {
+    const narrow = m[2] ? definitions.has(m[2]) && space.test(definitions.get(m[2])) && !usesShared(m[2])
+      : space.test(m[1]) && !shared.test(m[1]);
+    if (narrow) found.push(`${file.split('/').pop()}:${src.slice(0, m.index).split('\n').length}: ${m[0]}`);
+  }
+  return found;
+}
+
+test('the Redactor and the check read one separator class between a member name and its colon', () => {
+  const files = [`${CORE}Redactor.java`, `${CORE}JsonRedaction.java`, `${CORE}ProseRedaction.java`, './invariants.mjs'];
+  assert.deepEqual(files.flatMap(handWrittenBoundarySpaces), [],
+    'a hand-written whitespace class before a colon; build it from the shared separator class');
+  // Both definitions hold the same characters: the Redactor's as a Java regex class body, the check's as a JS one.
+  const javaBody = readFileSync(here(`${CORE}Redactor.java`), 'utf8')
+    .match(/String SEPARATOR_CHARACTERS = "((?:\\.|[^"\\])*)";/)[1].replace(/\\\\/g, '\\');
+  const jsBody = readFileSync(here('./invariants.mjs'), 'utf8').match(/const KEY_SEPARATOR = String\.raw`([^`]*)`;/)[1];
+  assert.equal(javaBody, jsBody, 'the Redactor\'s and the check\'s separator classes');
+  assert.equal(separatorClass().length, 254, 'separator class characters');
+});
+
+test('flags a JWK private member read across values when any separator class character stands before the kty colon or the member\'s', () => {
+  // The kty member sits outside the object or text that holds the private member, so only the reading across values
+  // makes the member private. Each separator is spelled raw and as unicode escapes.
+  const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+    invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+    findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+  const missed = [];
+  let texts = 0;
+  for (const c of separatorClass()) {
+    for (const spelled of [String.fromCodePoint(c), unicodeEscaped(c)]) {
+      for (const name of PRIVATE_MEMBERS) {
+        const kty = name === 'k' ? 'oct' : 'RSA';
+        for (const text of [`"kty"${spelled}:"${kty}"; {"${name}":"c0ntr0lS3p"}`,
+          `{"note":"x"}, "kty"${spelled}:"${kty}", "${name}"${spelled}:"c0ntr0lS3p"`]) {
+          texts++;
+          if (!entryPoints(text).every(Boolean)) missed.push(text);
+        }
+      }
+    }
+  }
+  assert.equal(texts, 254 * 2 * 8 * 2);
+  assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${texts} texts not flagged at every entry point`);
+});
+
+test('flags every input and accepts every Redactor output for a JWK member name that spells a member boundary with any separator class character: member-boundary-name-grid (762 rows)', () => {
+  // The Redactor masks such a text whole, as a JSON text, as JSON held in a JSON string and as a tree's member name.
+  const pairs = grid('member-boundary-name-grid');
+  assert.equal(pairs.length, 762, 'rows');
+  const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+    invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+    findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+  const valuesKept = pairs.filter(([, out]) => out.includes('public'));
+  const missed = pairs.filter(([input]) => !entryPoints(input).every(Boolean)).map(([input]) => input);
+  const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean)).map(([, out]) => out);
+  assert.equal(valuesKept.length, 0, `${valuesKept.length} of 762 outputs keep the value`);
+  assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of 762 inputs not flagged at every entry point`);
+  assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of 762 outputs flagged`);
 });
