@@ -7,9 +7,14 @@
 // It refuses, before changing anything, a target whose paths resolve (through symlinks or
 // junctions) outside the target or into the bundle. Each copied file is written to a new
 // temporary file and renamed over its name, so a link at that name is replaced, not followed.
-// Each folder is resolved and checked again just before it is changed. The folder that holds
-// the target is trusted: vendoring assumes no other process changes the target or that folder
-// while it runs, and the checks narrow, but do not close, the window for such a change.
+// Folders are resolved again, and must lie inside the target and outside the bundle, at these
+// points: the runs folder just before each stale run is removed (by its real path); each folder
+// just before it is created; and the folder of each copied file before its temporary file is
+// made, just before the rename, and before the temporary file is removed after a failure. At the
+// last two points the folder must also still resolve to where the temporary file was made; a
+// cleanup that fails that check is skipped and the original failure is reported. The folder
+// that holds the target is trusted: vendoring assumes no other process changes the target or
+// that folder while it runs, and the checks narrow, but do not close, the window for a change.
 // The published bundle is the rolling replay-bundle pre-release that publish-replay-bundle.yml
 // replaces after every green CI run on main. WORKBENCH_RELEASE_URL and WORKBENCH_API_URL point
 // the release modes elsewhere (the tests use a local server); GITHUB_TOKEN, when set, is sent to
@@ -123,13 +128,25 @@ function checkDestination(dist, target, files, staleRuns) {
 /**
  * Writes data to dir/name through a new file created only if absent ("wx") in the folder's real
  * location, then renamed over the name, so whatever is at the name (a file, a hard link or a
- * symlink) is replaced rather than written into. The folder is resolved just before and must be
- * inside within (and outside avoid, when given). The temporary file is removed on failure.
+ * symlink) is replaced rather than written into. The folder is resolved, and must be inside within
+ * (and outside avoid, when given), before the temporary file is made, again just before the
+ * rename, and again before the temporary file is removed after a failure; dir and the temporary
+ * file's folder must both still resolve to where the temporary file was made. A cleanup that
+ * fails that check is skipped, nothing is removed, and the original failure is thrown.
+ * hooks.beforeRename and hooks.beforeCleanup, given the temporary file's path, are for tests.
  */
-export function replaceFile(dir, name, data, { within, avoid, refuse = why => { throw new Error(`Refusing: ${why}.`); } }) {
+export function replaceFile(dir, name, data, { within, avoid, refuse = why => { throw new Error(`Refusing: ${why}.`); }, hooks = {} }) {
   const realDir = realpathSync.native(dir);
   checkResolved(dir, realDir, { within, avoid, refuse });
   const temp = join(realDir, `.${name}.vendor-${randomBytes(6).toString('hex')}.tmp`);
+  // Refuses unless dir and the temporary file's folder still resolve to realDir, inside within.
+  const recheck = () => {
+    for (const path of [dir, dirname(temp)]) {
+      const now = realpathSync.native(path);
+      checkResolved(path, now, { within, avoid, refuse });
+      if (now !== realDir) refuse(`${path} now resolves to ${now}, not ${realDir} where the temporary file was made`);
+    }
+  };
   const fd = openSync(temp, 'wx');
   try {
     try {
@@ -137,9 +154,18 @@ export function replaceFile(dir, name, data, { within, avoid, refuse = why => { 
     } finally {
       closeSync(fd);
     }
+    hooks.beforeRename?.(temp);
+    recheck();
     renameSync(temp, join(realDir, name));
   } catch (error) {
-    rmSync(temp, { force: true });
+    hooks.beforeCleanup?.(temp);
+    let safe = true;
+    try {
+      recheck();
+    } catch {
+      safe = false; // never remove through a folder that no longer resolves where it did
+    }
+    if (safe) rmSync(temp, { force: true });
     throw error;
   }
 }

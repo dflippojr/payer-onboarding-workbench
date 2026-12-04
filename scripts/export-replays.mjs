@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // Static replay export; Node 22+, JDK 21, git, synthetic payers only.
 // node scripts/export-replays.mjs; EXPORT_SKIP_BUILD=1 reuses the existing jar.
-// Before removing site-dist/ and target/export-replays/ it refuses either one when it, or a folder
-// between the repository and it, is a symlink or junction. Every bundle file is written to a new
-// temporary file in site-dist/ and renamed over its name, so a link at that name is replaced,
-// not followed, and each folder must still resolve inside site-dist/ just before the write. The
-// repository folder is trusted: no other process is expected to change site-dist/ or target/
-// while the export runs.
+// Before removing anything, and again just before removing each, it refuses site-dist/ or
+// target/export-replays/ when it, or a folder between the repository and it, is a symlink or
+// junction; site-dist/shared/ gets the same check before it is created. Every bundle file is
+// written to a new temporary file and renamed over its name (replaceFile in
+// vendor-into-site.mjs), so a link at that name is replaced, not followed. The file's folder must
+// resolve inside site-dist/ before the temporary file is made, just before the rename, and before
+// a cleanup after a failure, and still resolve to where the temporary file was made at the last
+// two; a cleanup that fails that check is skipped. The repository folder is trusted: no other
+// process is expected to change site-dist/ or target/ while the export runs.
 import { spawnSync } from 'node:child_process';
 import { createWorkbench, root } from './workbench-lifecycle.mjs';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
