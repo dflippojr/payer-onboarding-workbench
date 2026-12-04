@@ -225,6 +225,61 @@ class RegisteredJwksDeadlineTest {
     }
 
     @Test
+    void exchangeThatArrivesAfterAJoinerEndedTheFetchIsCancelledAtOnce() {
+        try (JwksFetchControls controls = new JwksFetchControls()) {
+            controls.publish("kid-a", keyA);
+            CountDownLatch sending = new CountDownLatch(1);
+            CountDownLatch releaseSend = new CountDownLatch(1);
+            AtomicInteger calls = new AtomicInteger();
+            RegisteredJwks.Options options = controls.options(Duration.ofSeconds(5))
+                    .failureBackoff(Duration.ofSeconds(1), Duration.ofSeconds(1));
+            RegisteredJwks.Transport stub = options.transport;
+            options.transport((url, timeout, maxBodyBytes) -> {
+                if (calls.incrementAndGet() == 1) {
+                    // Fetch A is held inside its send, before its exchange exists.
+                    sending.countDown();
+                    try {
+                        releaseSend.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return stub.send(url, timeout, maxBodyBytes);
+            });
+            RegisteredJwks verifier = controls.verifier(options);
+            try {
+                assertTimeoutPreemptively(WITHIN_DEADLINE, () -> {
+                    java.util.concurrent.CompletableFuture<Throwable> a =
+                            RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA);
+                    assertTrue(sending.await(5, TimeUnit.SECONDS), "fetch A never started sending");
+
+                    // A joiner finds A's deadline already passed and ends it while A is still sending.
+                    controls.advance(Duration.ofSeconds(6));
+                    MockPayer.HttpError joiner = assertThrows(MockPayer.HttpError.class,
+                            () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a"));
+                    assertTrue(joiner.getMessage().endsWith(": no complete response within 5000 ms"), joiner.getMessage());
+
+                    // After the backoff fetch B starts, and its exchange is still open.
+                    controls.advance(Duration.ofSeconds(1));
+                    java.util.concurrent.CompletableFuture<Throwable> b =
+                            RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA);
+                    controls.nextRequest();
+                    assertEquals(1, controls.timers.size(), "B armed its deadline");
+
+                    // A's send returns: its exchange is abandoned at once and no new deadline is armed for it.
+                    releaseSend.countDown();
+                    assertTrue(a.get(5, TimeUnit.SECONDS) instanceof MockPayer.HttpError);
+                    assertEquals(1, controls.cancels.get(), "A's late exchange is cancelled");
+                    assertEquals(1, controls.timers.size(), "no deadline timer for A");
+                    assertEquals(false, b.isDone(), "B is untouched");
+                });
+            } finally {
+                releaseSend.countDown();
+            }
+        }
+    }
+
+    @Test
     void callerJoiningLateWaitsOnlyForTheTimeLeftOnTheSharedFetch() {
         try (JwksFetchControls controls = new JwksFetchControls()) {
             controls.publish("kid-a", keyA);
