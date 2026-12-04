@@ -473,10 +473,11 @@ function ownStructure(value) {
  * A JWK private member's quoted name and its colon, where a member starts: after a brace or a comma, which the match
  * starts at, so each stretch of whitespace is read once.
  */
-const PRIVATE_MEMBER = new RegExp(`[{,][${WS}]*"(?:${[...JWK_PRIVATE_MEMBERS].join('|')})"[${WS}]*:[${WS}]*`, 'g');
+const PRIVATE_MEMBER = new RegExp(
+  `[{,][${WS}]*"(?:${[...JWK_PRIVATE_MEMBERS].join('|')})"[${KEY_SEPARATOR}]*:[${WS}]*`, 'gu');
 
-/** A kty member's quoted name and its colon, anywhere. */
-const KTY_MEMBER = new RegExp(`"kty"[${WS}]*:`, 'g');
+/** A kty member's quoted name and its colon, anywhere, with any {@link KEY_SEPARATOR} character between. */
+const KTY_MEMBER = new RegExp(`"kty"[${KEY_SEPARATOR}]*:`, 'gu');
 
 /** Whether the value at `at` in a decoding is the mask or null, up to where a value ends or its string's own quote closes. */
 function isMaskedInDecoding(pass, at) {
