@@ -206,7 +206,7 @@ final class RegisteredJwks {
                     if (miss) {
                         return null;
                     }
-                    throw state.lastFailure;
+                    throw rejected(state.lastFailure);
                 }
                 if (miss && state.missRefreshed && now - state.lastMissRefreshAt < missRefreshIntervalNanos) {
                     return null;
@@ -231,7 +231,8 @@ final class RegisteredJwks {
         try {
             return fetch.result.get(Math.max(0, fetch.deadlineAt - nanoClock.getAsLong()), TimeUnit.NANOSECONDS);
         } catch (ExecutionException e) {
-            throw e.getCause() instanceof MockPayer.HttpError error ? error : fetchFailed(state, e.getCause());
+            // Every fetch fails with a rejection; each caller gets its own copy of it.
+            throw rejected(e.getCause().getMessage());
         } catch (TimeoutException e) {
             expire(state, fetch);
             throw timedOut(state);
@@ -306,7 +307,7 @@ final class RegisteredJwks {
                 state.lastFailure = null;
                 state.failures = 0;
             } else {
-                state.lastFailure = error;
+                state.lastFailure = error.getMessage();
                 state.failures++;
                 state.retryAt = now + backoff(state.failures);
             }
@@ -405,8 +406,8 @@ final class RegisteredJwks {
         /** Whether a refresh for a missing kid has started, and when the latest one did. */
         boolean missRefreshed;
         long lastMissRefreshAt;
-        /** The latest fetch's failure, null after a success; no fetch starts again before {@code retryAt}. */
-        MockPayer.HttpError lastFailure;
+        /** The latest fetch's failure message, null after a success; no fetch starts again before {@code retryAt}. */
+        String lastFailure;
         int failures;
         long retryAt;
 

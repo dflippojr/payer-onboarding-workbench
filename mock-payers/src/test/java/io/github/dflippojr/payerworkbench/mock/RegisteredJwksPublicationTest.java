@@ -46,6 +46,7 @@ class RegisteredJwksPublicationTest {
             controls.advance(DEADLINE.plusSeconds(1));
             controls.nextTimer().run();
             assertTrue(a.get(5, TimeUnit.SECONDS) instanceof MockPayer.HttpError, "fetch A should have timed out");
+            assertEquals(1, controls.cancels.get(), "the deadline abandons the exchange");
 
             // The client drops kid-old; fetch B sees that and publishes.
             controls.unpublish("kid-old");
