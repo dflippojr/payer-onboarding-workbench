@@ -79,14 +79,18 @@ class RegisteredJwksDeadlineTest {
     void concurrentSameIssuerCallersAllFinishWithinTheDeadline() throws Exception {
         server = new SlowJwksServer(jwks("kid-a", keyA));
         server.stall = true;
-        RegisteredJwks verifier = verifier(DEADLINE);
+        // Long enough that every caller has joined the first fetch before it times out, even on a busy host.
+        RegisteredJwks verifier = verifier(Duration.ofSeconds(2));
         int callers = 4;
         pool = Executors.newFixedThreadPool(callers);
         CountDownLatch start = new CountDownLatch(1);
         List<Future<Throwable>> results = new ArrayList<>();
         for (int i = 0; i < callers; i++) {
+            boolean first = i == 0;
             results.add(pool.submit(() -> {
-                start.await();
+                if (!first) {
+                    start.await();
+                }
                 try {
                     verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a");
                     return null;
@@ -96,6 +100,7 @@ class RegisteredJwksDeadlineTest {
             }));
         }
 
+        server.awaitRequests(1);
         start.countDown();
         long deadline = System.nanoTime() + WITHIN_DEADLINE.toNanos();
         for (Future<Throwable> result : results) {
@@ -141,6 +146,21 @@ class RegisteredJwksDeadlineTest {
         server.stall = false;
         assertTimeoutPreemptively(WITHIN_DEADLINE, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a"));
         assertEquals(2, server.requests.get());
+    }
+
+    @Test
+    void refusedConnectionIsReportedAsAFetchFailure() throws IOException {
+        int port;
+        try (ServerSocket closed = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            port = closed.getLocalPort();
+        }
+        URI url = URI.create("http://127.0.0.1:" + port + "/jwks.json");
+        RegisteredJwks verifier = new RegisteredJwks(Map.of(ISSUER, url),
+                message -> new MockPayer.HttpError(401, "invalid_client", message), Duration.ofSeconds(30));
+        MockPayer.HttpError error = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a")));
+        assertTrue(error.getMessage().startsWith("Could not fetch JWKS for iss 'client' from " + url + ": "),
+                error.getMessage());
     }
 
     @Test
