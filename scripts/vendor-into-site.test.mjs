@@ -464,3 +464,25 @@ test('vendor leaves no temporary file behind when a copy cannot replace its name
   assert.deepEqual(listing(target).filter(name => name.includes('.vendor-')), []);
   assert.equal(readFileSync(join(target, 'replay.js', 'inside.txt'), 'utf8'), 'site file');
 });
+
+// The shared check the exporter and the workbench log use before removing or opening a path.
+test('refuseLinkedPath refuses a linked folder or file under its trusted base, and accepts plain paths', async () => {
+  const { refuseLinkedPath } = await import('./vendor-into-site.mjs');
+  assert.equal(typeof refuseLinkedPath, 'function');
+  const base = mkdtempSync(join(work, 'linked-path-'));
+  const outside = mkdtempSync(join(work, 'linked-outside-'));
+  writeFileSync(join(outside, 'file.txt'), 'outside dummy marker');
+  mkdirSync(join(base, 'plain', 'deeper'), { recursive: true });
+  writeFileSync(join(base, 'plain', 'log.txt'), '');
+  assert.doesNotThrow(() => refuseLinkedPath(join(base, 'plain', 'deeper', 'not-yet', 'x'), base));
+  assert.doesNotThrow(() => refuseLinkedPath(join(base, 'plain', 'log.txt'), base));
+  dirLink(outside, join(base, 'target'));
+  assert.throws(() => refuseLinkedPath(join(base, 'target', 'export-replays'), base), /Refusing .*target/);
+  assert.throws(() => refuseLinkedPath(join(base, 'target'), base), /Refusing .*target/);
+  symlinkSync(join(outside, 'file.txt'), join(base, 'plain', 'leaf.txt'), 'file');
+  assert.throws(() => refuseLinkedPath(join(base, 'plain', 'leaf.txt'), base), /Refusing .*leaf\.txt/);
+  linkSync(join(outside, 'file.txt'), join(base, 'plain', 'hard.txt'));
+  assert.throws(() => refuseLinkedPath(join(base, 'plain', 'hard.txt'), base), /Refusing .*hard\.txt/);
+  assert.throws(() => refuseLinkedPath(outside, base), /Refusing .*outside/);
+  assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'outside dummy marker');
+});

@@ -2,7 +2,8 @@
 // The timeout turns a regression to an unbounded cleanup wait into a failed test instead of a hung job.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
@@ -14,14 +15,14 @@ const source = readFileSync(new URL('./workbench-lifecycle.mjs', import.meta.url
 // realRoot runs the lifecycle module with its real fs against a repository root of the caller's choosing.
 async function fixture({ platform = 'linux', env = {}, jars = ['workbench-app-1.jar',
   'workbench-app-0.jar.original'], log = 'started on port 43210',
-  buildResult = { status: 0 }, spawnError, synchronousError, afterDelay, realRoot } = {}) {
+  buildResult = { status: 0 }, spawnError, synchronousError, afterDelay, realRoot, refuseLog = false } = {}) {
   const child = new EventEmitter();
   Object.assign(child, { pid: 12345, exitCode: null, signalCode: null, kills: 0, signals: [], unrefs: 0 });
   child.kill = signal => { child.kills++; child.signals.push(signal); return true; };
   child.unref = () => { child.unrefs++; };
   const parent = new EventEmitter();
   Object.assign(parent, { platform, env, exits: [], exit(code) { this.exits.push(code); } });
-  const calls = { builds: [], spawns: [], opens: [], closes: [], delays: [], logs: [], errors: [] };
+  const calls = { builds: [], spawns: [], opens: [], closes: [], delays: [], logs: [], errors: [], checks: [] };
   let now = 0, nextTimer = 0;
   const timers = new Map();
   function advance(ms) {
@@ -57,6 +58,10 @@ async function fixture({ platform = 'linux', env = {}, jars = ['workbench-app-1.
       closeSync(fd) { calls.closes.push(fd); },
     },
     'node:path': path, 'node:url': url,
+    './vendor-into-site.mjs': { refuseLinkedPath(...args) {
+      calls.checks.push(args);
+      if (refuseLog) throw new Error(`Refusing ${args[0]}: test refusal`);
+    } },
     'node:timers/promises': { async setTimeout(ms) {
       calls.delays.push(ms);
       afterDelay?.(child, calls.delays.length);
@@ -443,7 +448,8 @@ for (const script of ['demo.mjs', 'export-replays.mjs']) {
     }) };
     const modules = { 'node:path': path, 'node:child_process': { spawnSync() {} },
       'node:fs': Object.fromEntries(['mkdirSync', 'readdirSync', 'readFileSync', 'rmSync', 'writeFileSync', 'copyFileSync']
-        .map(name => [name, () => {}])), './workbench-lifecycle.mjs': lifecycle };
+        .map(name => [name, () => {}])), './workbench-lifecycle.mjs': lifecycle,
+      './vendor-into-site.mjs': { refuseLinkedPath() {}, replaceFile() {}, realLocation: dir => dir } };
     const module = new SourceTextModule(readFileSync(new URL(script, import.meta.url), 'utf8'), { context });
     await module.link(specifier => {
       const values = modules[specifier];
@@ -576,4 +582,159 @@ test('only findAppJar names the workbench-app jar pattern', () => {
   walk(path.join(repoRoot, 'scripts'));
   walk(path.join(repoRoot, '.claude'));
   assert.deepEqual(found, [path.join('scripts', 'workbench-lifecycle.mjs')]);
+});
+
+test('start checks the log path for links before opening it, and opens nothing when refused', async () => {
+  const f = await fixture();
+  await f.create('DEMO_SKIP_BUILD').start('app.jar', 'app.log');
+  assert.deepEqual(f.calls.checks.map(args => args[0]), ['app.log']);
+  const refused = await fixture({ refuseLog: true });
+  await assert.rejects(refused.create('DEMO_SKIP_BUILD').start('app.jar', 'app.log'), /Refusing app\.log/);
+  assert.deepEqual(refused.calls.opens, []);
+  assert.deepEqual(refused.calls.spawns, []);
+});
+
+// export-replays.mjs with its real filesystem writes, against a disposable repository root and a
+// stand-in workbench that answers over a stub fetch. onFetch(path, count) runs before each answer.
+async function runExport(root, onFetch = () => {}) {
+  const errors = [];
+  const parent = { exitCode: 0 };
+  let fault = null;
+  let count = 0;
+  const findings = () => fault === null ? [{ severity: 'PASS', checkId: 'auth.token' }, { severity: 'PASS', checkId: 'response.schema' }]
+    : [{ severity: 'FAIL', checkId: { 'malformed-card': 'response.schema', 'slow-response': 'perf.latency' }[fault] ?? 'auth.jwt-audience' }];
+  async function fetch(address, options = {}) {
+    const route = address.replace('http://workbench.test', '');
+    onFetch(route, ++count);
+    let body;
+    if (route === '/api/payers') {
+      body = [{ payerId: 'northwind-synthetic', connections: [{ baseUrl: 'http://127.0.0.1:18181', jwksUrl: null }] }];
+    } else if (route === '/api/runs' && options.method === 'POST') {
+      fault = JSON.parse(options.body).faults[0] ?? null;
+      body = { runId: 'run-1' };
+    } else {
+      body = { workbenchVersion: '0.0.0-test', findings: findings(), verdict: { status: fault ? 'FAIL' : 'PASS' },
+        payer: { displayName: 'Northwind' } };
+    }
+    return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  }
+  const context = createContext({ process: parent, console: { log() {}, error: message => errors.push(message) },
+    fetch, AbortSignal, URL });
+  const lifecycle = { root, createWorkbench: () => ({
+    build: () => 'app.jar', start: async () => 'http://workbench.test', stop: async () => {},
+  }) };
+  let vendorModule = {};
+  try {
+    vendorModule = await import('./vendor-into-site.mjs');
+  } catch {
+    // an older vendor script is fine: the exporter only links it when it imports it
+  }
+  const modules = { 'node:path': path, 'node:child_process': { spawnSync: () => ({ status: 1 }) },
+    'node:fs': fs, './workbench-lifecycle.mjs': lifecycle, './vendor-into-site.mjs': vendorModule };
+  const module = new SourceTextModule(readFileSync(new URL('export-replays.mjs', import.meta.url), 'utf8'), { context });
+  await module.link(specifier => {
+    const values = modules[specifier];
+    return new SyntheticModule(Object.keys(values).filter(key => key !== 'default'), function () {
+      for (const [key, value] of Object.entries(values)) if (key !== 'default') this.setExport(key, value);
+    }, { context });
+  });
+  await module.evaluate();
+  return { exitCode: parent.exitCode, errors };
+}
+
+// A disposable repository root with the files the exporter copies, and a folder outside it with a marker.
+function exportFixture() {
+  const base = mkdtempSync(path.join(tmpdir(), 'pw-export-test-'));
+  const root = path.join(base, 'repo');
+  const outside = path.join(base, 'outside');
+  for (const name of ['replay.js', 'replay.css', 'index.html']) {
+    mkdirSync(path.join(root, 'replay'), { recursive: true });
+    writeFileSync(path.join(root, 'replay', name), `replay ${name}`);
+  }
+  const shared = path.join(root, 'workbench-app', 'src', 'main', 'resources', 'static', 'shared');
+  mkdirSync(shared, { recursive: true });
+  writeFileSync(path.join(shared, 'present.js'), 'export {}');
+  mkdirSync(path.join(outside, 'export-replays'), { recursive: true });
+  writeFileSync(path.join(outside, 'export-replays', 'marker.txt'), 'outside dummy marker');
+  writeFileSync(path.join(outside, 'victim.txt'), 'outside dummy marker');
+  return { base, root, outside, out: path.join(root, 'site-dist') };
+}
+const dirLink = (to, at) => symlinkSync(to, at, process.platform === 'win32' ? 'junction' : 'dir');
+
+test('export-replays.mjs writes the bundle into a plain repository', async () => {
+  const f = exportFixture();
+  try {
+    const { exitCode, errors } = await runExport(f.root);
+    assert.equal(exitCode, 0, errors.join('\n'));
+    assert.deepEqual(readdirSync(f.out).sort(), ['index.html', 'manifest.json', 'replay.css', 'replay.js', 'runs', 'shared']);
+    assert.equal(readdirSync(path.join(f.out, 'runs')).length, 6);
+    assert.equal(readFileSync(path.join(f.out, 'replay.js'), 'utf8'), 'replay replay.js');
+  } finally {
+    rmSync(f.base, { recursive: true, force: true });
+  }
+});
+
+test('export-replays.mjs refuses a target folder that links outside the repository, before changing outputs', async () => {
+  const f = exportFixture();
+  try {
+    mkdirSync(f.out);
+    writeFileSync(path.join(f.out, 'old.txt'), 'previous export');
+    dirLink(f.outside, path.join(f.root, 'target'));
+    const { exitCode, errors } = await runExport(f.root);
+    assert.equal(exitCode, 1);
+    assert.match(errors.join('\n'), /Refusing .*target/);
+    assert.equal(readFileSync(path.join(f.outside, 'export-replays', 'marker.txt'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(path.join(f.out, 'old.txt'), 'utf8'), 'previous export');
+  } finally {
+    rmSync(f.base, { recursive: true, force: true });
+  }
+});
+
+test('export-replays.mjs replaces an output symlink installed during the run instead of following it', async () => {
+  const f = exportFixture();
+  try {
+    const run = path.join(f.out, 'runs', 'northwind-healthy.json');
+    const { exitCode, errors } = await runExport(f.root, (route, count) => {
+      if (count === 1) symlinkSync(path.join(f.outside, 'victim.txt'), run, 'file');
+    });
+    assert.equal(exitCode, 0, errors.join('\n'));
+    assert.equal(readFileSync(path.join(f.outside, 'victim.txt'), 'utf8'), 'outside dummy marker');
+    assert.ok(lstatSync(run).isFile(), 'the run must be a regular file');
+    assert.equal(JSON.parse(readFileSync(run, 'utf8')).payer.displayName, 'Northwind');
+  } finally {
+    rmSync(f.base, { recursive: true, force: true });
+  }
+});
+
+test('export-replays.mjs replaces an output hard link installed during the run, leaving the other name unchanged', async () => {
+  const f = exportFixture();
+  try {
+    const { exitCode, errors } = await runExport(f.root, (route, count) => {
+      if (count === 1) linkSync(path.join(f.outside, 'victim.txt'), path.join(f.out, 'replay.js'));
+    });
+    assert.equal(exitCode, 0, errors.join('\n'));
+    assert.equal(readFileSync(path.join(f.outside, 'victim.txt'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(path.join(f.out, 'replay.js'), 'utf8'), 'replay replay.js');
+  } finally {
+    rmSync(f.base, { recursive: true, force: true });
+  }
+});
+
+test('export-replays.mjs refuses to write through an output folder swapped for a link during the run', async () => {
+  const f = exportFixture();
+  try {
+    const away = path.join(f.outside, 'runs-elsewhere');
+    mkdirSync(away);
+    const { exitCode, errors } = await runExport(f.root, (route, count) => {
+      if (count === 1) {
+        rmSync(path.join(f.out, 'runs'), { recursive: true });
+        dirLink(away, path.join(f.out, 'runs'));
+      }
+    });
+    assert.equal(exitCode, 1);
+    assert.match(errors.join('\n'), /Refusing/);
+    assert.deepEqual(readdirSync(away), []);
+  } finally {
+    rmSync(f.base, { recursive: true, force: true });
+  }
 });
