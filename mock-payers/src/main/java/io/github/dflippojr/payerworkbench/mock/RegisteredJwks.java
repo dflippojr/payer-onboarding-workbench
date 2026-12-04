@@ -40,9 +40,18 @@ import java.util.function.LongSupplier;
 /**
  * Verifies against registered URLs only; untrusted JWT jku headers are never followed.
  *
- * <p>One deadline covers each whole JWKS exchange: connect, headers and body. Callers for the same issuer share one
- * in-flight fetch and wait for it no longer than that deadline, and a caller whose key is already in the cached set
- * never waits on a refresh.
+ * <p>A JWKS fetch is bounded in time, size and rate, and only the issuer's current fetch publishes:
+ * <ul>
+ *   <li>One deadline, fixed when the fetch starts, covers the whole exchange: connect, headers and body. Callers for
+ *       the same issuer share the fetch in flight and wait only for the time left on it; a caller whose key is in the
+ *       cached set never waits.</li>
+ *   <li>A fetch publishes only while it is still the issuer's current fetch and before its deadline, decided in one
+ *       step under the issuer's lock; a fetch that lost writes nothing. Parsing runs on a small bounded executor,
+ *       never on a caller's thread.</li>
+ *   <li>A body is read up to {@link #MAX_BODY_BYTES}; a set's key count and key sizes are limited.</li>
+ *   <li>Refreshes for unknown kids are spaced by an interval, failed fetches back off, and a cached set is used for
+ *       at most its maximum age.</li>
+ * </ul>
  */
 final class RegisteredJwks {
 
@@ -105,6 +114,7 @@ final class RegisteredJwks {
     private final Map<String, IssuerKeys> issuers;
     private final Duration fetchDeadline;
     private final long missRefreshIntervalNanos;
+    private final long maxAgeNanos;
     private final long failureBackoffNanos;
     private final long maxFailureBackoffNanos;
     private final LongSupplier nanoClock;
@@ -128,6 +138,7 @@ final class RegisteredJwks {
         this.rejected = rejected;
         this.fetchDeadline = options.deadline;
         this.missRefreshIntervalNanos = options.missRefreshInterval.toNanos();
+        this.maxAgeNanos = options.maxAge.toNanos();
         this.failureBackoffNanos = options.failureBackoff.toNanos();
         this.maxFailureBackoffNanos = options.maxFailureBackoff.toNanos();
         this.nanoClock = Objects.requireNonNull(options.nanoClock, "nanoClock");
@@ -175,20 +186,22 @@ final class RegisteredJwks {
      * <p>A kid missing from a cached set (the client may have rotated keys) refreshes it at most once per
      * {@code missRefreshInterval}; the first such refresh after the set was fetched is always allowed. After a failed
      * fetch no new one starts until a backoff that doubles with each consecutive failure has passed: meanwhile a kid
-     * missing from a cached set is simply not found, and with no set the last failure is repeated.
+     * missing from a cached set is simply not found, and with no set the last failure is repeated. A set older than
+     * {@code maxAge} counts as no set: the next lookup fetches it again and fails if that fetch fails.
      */
     private JWK lookup(IssuerKeys state, String keyId) {
         Fetch fetch;
         boolean start = false;
         synchronized (state) {
-            JWK cached = state.keys == null ? null : state.keys.getKeyByKeyId(keyId);
+            long now = nanoClock.getAsLong();
+            boolean fresh = state.keys != null && now - state.fetchedAt < maxAgeNanos;
+            JWK cached = fresh ? state.keys.getKeyByKeyId(keyId) : null;
             if (cached != null) {
                 return cached;
             }
             fetch = state.current;
             if (fetch == null) {
-                long now = nanoClock.getAsLong();
-                boolean miss = state.keys != null;
+                boolean miss = fresh;
                 if (state.lastFailure != null && now - state.retryAt < 0) {
                     if (miss) {
                         return null;
@@ -283,17 +296,19 @@ final class RegisteredJwks {
                 return;
             }
             state.current = null;
-            if (error == null && nanoClock.getAsLong() - fetch.deadlineAt >= 0) {
+            long now = nanoClock.getAsLong();
+            if (error == null && now - fetch.deadlineAt >= 0) {
                 error = timedOut(state);
             }
             if (error == null) {
                 state.keys = parsed;
+                state.fetchedAt = now;
                 state.lastFailure = null;
                 state.failures = 0;
             } else {
                 state.lastFailure = error;
                 state.failures++;
-                state.retryAt = nanoClock.getAsLong() + backoff(state.failures);
+                state.retryAt = now + backoff(state.failures);
             }
         }
         if (error == null) {
@@ -383,6 +398,8 @@ final class RegisteredJwks {
         final String issuer;
         final URI url;
         JWKSet keys;
+        /** When {@link #keys} was published. */
+        long fetchedAt;
         /** The issuer's current fetch: the only one that may publish, and only before its deadline. */
         Fetch current;
         /** Whether a refresh for a missing kid has started, and when the latest one did. */
