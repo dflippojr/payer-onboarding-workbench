@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, win32 } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -425,4 +425,31 @@ test('insidePath judges resolved Windows paths, including another drive', () => 
   assert.equal(insidePath('C:\\site\\workbench-2', 'C:\\site\\workbench', win32), false);
   assert.equal(insidePath('D:\\site\\workbench\\runs', 'C:\\site\\workbench', win32), false);
   assert.equal(insidePath('c:\\SITE\\Workbench\\..foo', 'C:\\site\\workbench', win32), true);
+});
+
+// Each copied file replaces whatever is at its name, instead of writing into what is there.
+test('vendor replaces an existing output that is a hard link, leaving the other name unchanged', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const { target, outside } = linkedFixture();
+  linkSync(join(outside, 'stale.json'), join(target, 'replay.js'));
+  assert.equal(vendor(dist, target), 2);
+  assert.equal(readFileSync(join(target, 'replay.js'), 'utf8'), 'export {}');
+  assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(listing(outside), ['stale.json']);
+  assert.deepEqual(listing(target), ['manifest.json', 'replay.js']);
+});
+
+test('vendor replaces an existing output that is a symlink with a regular file, without following it', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const target = site('9c386b11a911');
+  mkdirSync(join(target, 'keep'));
+  writeFileSync(join(target, 'keep', 'original.js'), 'site file');
+  symlinkSync(join(target, 'keep', 'original.js'), join(target, 'replay.js'), 'file');
+  assert.equal(vendor(dist, target), 2);
+  assert.ok(lstatSync(join(target, 'replay.js')).isFile(), 'replay.js must be a regular file');
+  assert.equal(readFileSync(join(target, 'replay.js'), 'utf8'), 'export {}');
+  assert.equal(readFileSync(join(target, 'keep', 'original.js'), 'utf8'), 'site file');
+  assert.deepEqual(listing(target), ['keep', 'manifest.json', 'replay.js']);
 });
