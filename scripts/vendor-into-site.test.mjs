@@ -6,9 +6,9 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, win32 } from 'node:path';
+import { basename, join, resolve, win32 } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { insidePath, vendor } from './vendor-into-site.mjs';
 
@@ -485,4 +485,48 @@ test('refuseLinkedPath refuses a linked folder or file under its trusted base, a
   assert.throws(() => refuseLinkedPath(join(base, 'plain', 'hard.txt'), base), /Refusing .*hard\.txt/);
   assert.throws(() => refuseLinkedPath(outside, base), /Refusing .*outside/);
   assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'outside dummy marker');
+});
+
+// The folder a file is written in is resolved again just before the rename and before any
+// cleanup. hooks run at those two moments so the tests can replace the folder deterministically.
+function swapFixture() {
+  const within = realpathSync(mkdtempSync(join(work, 'swap-dest-')));
+  const outside = mkdtempSync(join(work, 'swap-outside-'));
+  mkdirSync(join(within, 'sub'));
+  writeFileSync(join(outside, 'replay.js'), 'outside dummy marker');
+  // Replace within/sub by a link to outside; plant a file named like the temporary file there.
+  const swap = temp => {
+    renameSync(join(within, 'sub'), join(within, 'sub-moved'));
+    dirLink(outside, join(within, 'sub'));
+    writeFileSync(join(outside, basename(temp)), 'outside dummy marker');
+  };
+  return { within, outside, swap };
+}
+
+test('replaceFile refuses to rename when its folder is replaced by a link after the temporary file is made', async () => {
+  const { replaceFile } = await import('./vendor-into-site.mjs');
+  const { within, outside, swap } = swapFixture();
+  let planted;
+  assert.throws(() => replaceFile(join(within, 'sub'), 'replay.js', 'export {}', {
+    within, hooks: { beforeRename: temp => { planted = basename(temp); swap(temp); } },
+  }), /Refusing/);
+  assert.ok(planted, 'the beforeRename hook must run');
+  assert.equal(readFileSync(join(outside, 'replay.js'), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(outside, planted), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(readdirSync(outside).sort(), [planted, 'replay.js'].sort());
+});
+
+test('replaceFile skips the cleanup when its folder is replaced by a link after a failed rename, and reports the failure', async () => {
+  const { replaceFile } = await import('./vendor-into-site.mjs');
+  const { within, outside, swap } = swapFixture();
+  mkdirSync(join(within, 'sub', 'replay.js'));
+  writeFileSync(join(within, 'sub', 'replay.js', 'inside.txt'), 'site file');
+  let planted;
+  assert.throws(() => replaceFile(join(within, 'sub'), 'replay.js', 'export {}', {
+    within, hooks: { beforeCleanup: temp => { planted = basename(temp); swap(temp); } },
+  }), error => ['EISDIR', 'ENOTEMPTY', 'EEXIST', 'EPERM'].includes(error.code));
+  assert.ok(planted, 'the beforeCleanup hook must run');
+  assert.equal(readFileSync(join(outside, planted), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(outside, 'replay.js'), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(within, 'sub-moved', 'replay.js', 'inside.txt'), 'utf8'), 'site file');
 });
