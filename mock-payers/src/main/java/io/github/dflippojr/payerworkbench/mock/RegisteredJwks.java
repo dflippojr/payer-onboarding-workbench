@@ -243,25 +243,56 @@ final class RegisteredJwks {
     }
 
     /**
-     * Sends the request and arms the deadline. The response is parsed on the parse executor, never on a caller's
-     * thread, even when the exchange has already completed by the time it is registered here.
+     * Sends the request and arms the deadline for the time left on it. The exchange is attached under the issuer's
+     * monitor: if the fetch already ended (a joiner reached its deadline while it was sending), the exchange is
+     * cancelled at once instead. The response is parsed on the parse executor, never on a caller's thread, even when
+     * the exchange has already completed by the time it is registered here.
      */
     private void startFetch(IssuerKeys state, Fetch fetch) {
+        synchronized (state) {
+            if (state.current != fetch) {
+                return;
+            }
+        }
+        long left = fetch.deadlineAt - nanoClock.getAsLong();
+        if (left <= 0) {
+            expire(state, fetch);
+            return;
+        }
+        CompletableFuture<Fetched> exchange;
         try {
-            CompletableFuture<Fetched> exchange = transport.send(state.url, fetchDeadline, maxBodyBytes);
-            fetch.exchange = exchange;
-            scheduler.schedule(fetchDeadline, () -> expire(state, fetch));
-            exchange.whenComplete((response, failure) -> {
-                try {
-                    parseExecutor.execute(() -> finish(state, fetch, response, failure));
-                } catch (RejectedExecutionException e) {
-                    settle(state, fetch, null, rejected(prefix(state) + "too many key sets waiting to be parsed"));
-                }
-            });
+            exchange = transport.send(state.url, Duration.ofNanos(left), maxBodyBytes);
         } catch (RuntimeException e) {
             // A request that cannot even be sent must not leave a fetch for later callers to wait on.
             settle(state, fetch, null, fetchFailed(state, e));
+            return;
         }
+        boolean attached;
+        synchronized (state) {
+            attached = state.current == fetch;
+            if (attached) {
+                fetch.exchange = exchange;
+            }
+        }
+        if (!attached) {
+            exchange.cancel(true);
+            return;
+        }
+        try {
+            scheduler.schedule(Duration.ofNanos(Math.max(0, fetch.deadlineAt - nanoClock.getAsLong())),
+                    () -> expire(state, fetch));
+        } catch (RuntimeException e) {
+            settle(state, fetch, null, fetchFailed(state, e));
+            exchange.cancel(true);
+            return;
+        }
+        exchange.whenComplete((response, failure) -> {
+            try {
+                parseExecutor.execute(() -> finish(state, fetch, response, failure));
+            } catch (RejectedExecutionException e) {
+                settle(state, fetch, null, rejected(prefix(state) + "too many key sets waiting to be parsed"));
+            }
+        });
     }
 
     /** Parses the response, which has no side effects, then offers the result for publication. */
