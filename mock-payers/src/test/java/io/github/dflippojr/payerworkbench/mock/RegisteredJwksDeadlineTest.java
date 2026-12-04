@@ -183,6 +183,72 @@ class RegisteredJwksDeadlineTest {
         }
     }
 
+    @Test
+    void alreadyCompletedExchangeWithABlockedParserStillEndsEveryCallerAtTheDeadline() {
+        try (JwksFetchControls controls = new JwksFetchControls()) {
+            CountDownLatch parsing = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            controls.publish("kid-a", keyA).autoReply = true;
+            RegisteredJwks.Options options = controls.options(DEADLINE).nanoClock(System::nanoTime)
+                    .scheduler(new RegisteredJwks.Options().scheduler)
+                    .beforePublish(issuer -> {
+                        parsing.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+            RegisteredJwks verifier = controls.verifier(options);
+            try {
+                assertTimeoutPreemptively(WITHIN_DEADLINE.plusSeconds(4), () -> {
+                    List<java.util.concurrent.CompletableFuture<Throwable>> callers = new ArrayList<>();
+                    callers.add(RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA));
+                    assertTrue(parsing.await(5, TimeUnit.SECONDS), "the response was never parsed");
+                    for (int i = 0; i < 3; i++) {
+                        callers.add(RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA));
+                    }
+                    for (java.util.concurrent.CompletableFuture<Throwable> caller : callers) {
+                        Throwable outcome = caller.get(WITHIN_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+                        assertTrue(outcome instanceof MockPayer.HttpError
+                                && outcome.getMessage().endsWith(": no complete response within 500 ms"),
+                                String.valueOf(outcome));
+                    }
+                    assertEquals(1, controls.sends.get(), "the callers shared one fetch");
+                });
+            } finally {
+                release.countDown();
+            }
+            assertTimeoutPreemptively(WITHIN_DEADLINE, controls.parser::awaitIdle);
+            assertEquals(List.of(), verifier.cachedKeyIds(ISSUER), "a parse that finished after the deadline publishes nothing");
+        }
+    }
+
+    @Test
+    void callerJoiningLateWaitsOnlyForTheTimeLeftOnTheSharedFetch() {
+        try (JwksFetchControls controls = new JwksFetchControls()) {
+            controls.publish("kid-a", keyA);
+            RegisteredJwks verifier = controls.verifier(controls.options(Duration.ofSeconds(30)));
+            assertTimeoutPreemptively(WITHIN_DEADLINE.plusSeconds(4), () -> {
+                java.util.concurrent.CompletableFuture<Throwable> first =
+                        RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA);
+                controls.nextRequest();
+                controls.advance(Duration.ofMillis(29_900));
+
+                // 100 ms of the 30 s deadline are left, so the joiner gives up after about 100 ms, and so does the fetch.
+                java.util.concurrent.CompletableFuture<Throwable> joiner =
+                        RegisteredJwksPublicationTest.attempt(verifier, "kid-a", keyA);
+                for (java.util.concurrent.CompletableFuture<Throwable> caller : List.of(joiner, first)) {
+                    Throwable outcome = caller.get(WITHIN_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+                    assertTrue(outcome instanceof MockPayer.HttpError
+                            && outcome.getMessage().endsWith(": no complete response within 30000 ms"),
+                            String.valueOf(outcome));
+                }
+                assertEquals(1, controls.sends.get(), "the late caller joined the fetch in flight");
+            });
+        }
+    }
+
     private RegisteredJwks verifier(Duration deadline) {
         return new RegisteredJwks(Map.of(ISSUER, server.url()),
                 message -> new MockPayer.HttpError(401, "invalid_client", message),
