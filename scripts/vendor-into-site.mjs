@@ -12,7 +12,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import nodePath, { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
@@ -21,10 +21,12 @@ export const RELEASE_URL = 'https://github.com/dflippojr/payer-onboarding-workbe
 export const API_URL = 'https://api.github.com/repos/dflippojr/payer-onboarding-workbench';
 export const BUNDLE_ASSET = 'replay-bundle.tar.gz';
 
-const inside = (child, parent) => {
-  const rel = relative(parent, child);
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-};
+/** Whether child is parent or lies under it, by path text; path is node:path or one of its platform variants. */
+export function insidePath(child, parent, path = nodePath) {
+  const rel = path.relative(parent, child);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+const inside = (child, parent) => insidePath(child, parent);
 
 /** Copies every file under dist into target, after removing the target's runs/*.json. Returns the file count. */
 export function vendor(dist, target) {

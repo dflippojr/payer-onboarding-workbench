@@ -8,9 +8,9 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { vendor } from './vendor-into-site.mjs';
+import { insidePath, vendor } from './vendor-into-site.mjs';
 
 const script = join(import.meta.dirname, 'vendor-into-site.mjs');
 const PUBLISHED = 'aaaaaaaaaaaa';
@@ -290,4 +290,139 @@ test('vendor refuses every child folder of the bundle and accepts every sibling,
   for (const name of names) {
     assert.equal(vendor(dist, resolve(dist, '..', name)), 1, `sibling ${name}`);
   }
+});
+
+// The destination is judged by where its paths really lead, not by how they are spelled.
+// Links are directory symlinks here, or junctions on Windows, which resolve the same way.
+const dirLink = (to, at) => symlinkSync(to, at, process.platform === 'win32' ? 'junction' : 'dir');
+
+// A target with one stale run, and a folder outside it with a marker file.
+function linkedFixture() {
+  const target = site('9c386b11a911');
+  const outside = mkdtempSync(join(work, 'outside-dest-'));
+  writeFileSync(join(outside, 'stale.json'), 'outside dummy marker');
+  return { target, outside };
+}
+
+const listing = dir => readdirSync(dir).sort();
+
+test('vendor refuses a destination whose runs folder links outside it, before changing anything', () => {
+  const dist = site(PUBLISHED);
+  mkdirSync(join(dist, 'runs'));
+  writeFileSync(join(dist, 'runs', 'new-run.json'), '{"new":true}');
+  const { target, outside } = linkedFixture();
+  dirLink(outside, join(target, 'runs'));
+  assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+  assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(listing(outside), ['stale.json']);
+  assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+});
+
+test('vendor refuses a destination that is, or contains, a link into the bundle, before changing anything', async t => {
+  const fresh = () => {
+    const dist = site(PUBLISHED);
+    mkdirSync(join(dist, 'runs'));
+    writeFileSync(join(dist, 'runs', 'kept.json'), '{"kept":true}');
+    return dist;
+  };
+  const unchanged = dist => {
+    assert.deepEqual(listing(dist), ['manifest.json', 'runs']);
+    assert.deepEqual(listing(join(dist, 'runs')), ['kept.json']);
+    assert.equal(readFileSync(join(dist, 'runs', 'kept.json'), 'utf8'), '{"kept":true}');
+    assert.equal(readFileSync(join(dist, 'manifest.json'), 'utf8'), manifest(PUBLISHED));
+  };
+  await t.test('the destination itself links to the bundle', () => {
+    const dist = fresh();
+    const target = join(work, `link-to-bundle-${Math.random().toString(16).slice(2)}`);
+    dirLink(dist, target);
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    unchanged(dist);
+  });
+  await t.test('the destination links to a folder inside the bundle', () => {
+    const dist = fresh();
+    const target = join(work, `link-into-bundle-${Math.random().toString(16).slice(2)}`);
+    dirLink(join(dist, 'runs'), target);
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    unchanged(dist);
+  });
+  await t.test('the destination runs folder links to the bundle runs folder', () => {
+    const dist = fresh();
+    const target = site('9c386b11a911');
+    dirLink(join(dist, 'runs'), join(target, 'runs'));
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves (outside the destination|into the bundle)/s);
+    unchanged(dist);
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+});
+
+test('vendor refuses a deeper folder or an existing output file that links outside the destination', async t => {
+  await t.test('a folder the copy writes through', () => {
+    const dist = site(PUBLISHED);
+    mkdirSync(join(dist, 'assets', 'img'), { recursive: true });
+    writeFileSync(join(dist, 'assets', 'img', 'logo.svg'), '<svg/>');
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    writeFileSync(join(target, 'runs', 'stale.json'), 'keep this run');
+    mkdirSync(join(target, 'assets'));
+    dirLink(outside, join(target, 'assets', 'img'));
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.deepEqual(listing(outside), ['stale.json']);
+    assert.equal(readFileSync(join(target, 'runs', 'stale.json'), 'utf8'), 'keep this run');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('an output file', () => {
+    const dist = site(PUBLISHED);
+    writeFileSync(join(dist, 'replay.js'), 'export {}');
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    writeFileSync(join(target, 'runs', 'stale.json'), 'keep this run');
+    symlinkSync(join(outside, 'stale.json'), join(target, 'replay.js'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(join(target, 'runs', 'stale.json'), 'utf8'), 'keep this run');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('an output file whose link leads nowhere', () => {
+    const dist = site(PUBLISHED);
+    writeFileSync(join(dist, 'replay.js'), 'export {}');
+    const { target, outside } = linkedFixture();
+    symlinkSync(join(outside, 'not-yet.js'), join(target, 'replay.js'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    assert.ok(!existsSync(join(outside, 'not-yet.js')));
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('a stale run that links outside', () => {
+    const dist = site(PUBLISHED);
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    symlinkSync(join(outside, 'stale.json'), join(target, 'runs', 'old.json'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+});
+
+test('vendor still follows links that stay inside the destination, and a destination reached through a linked parent', () => {
+  const dist = site(PUBLISHED);
+  mkdirSync(join(dist, 'runs'));
+  writeFileSync(join(dist, 'runs', 'new-run.json'), '{"new":true}');
+  const real = mkdtempSync(join(work, 'real-parent-'));
+  const parentLink = join(work, `parent-link-${Math.random().toString(16).slice(2)}`);
+  dirLink(real, parentLink);
+  const target = join(parentLink, 'workbench');
+  mkdirSync(join(target, 'recorded'), { recursive: true });
+  writeFileSync(join(target, 'recorded', 'stale.json'), '{}');
+  dirLink(join(target, 'recorded'), join(target, 'runs'));
+  assert.equal(vendor(dist, target), 2);
+  assert.deepEqual(listing(join(real, 'workbench', 'recorded')), ['new-run.json']);
+});
+
+// Junctions can only be made on Windows; the containment check is also tested with Windows paths.
+test('insidePath judges resolved Windows paths, including another drive', () => {
+  assert.equal(insidePath('C:\\site\\workbench\\runs', 'C:\\site\\workbench', win32), true);
+  assert.equal(insidePath('C:\\site\\workbench', 'C:\\site\\workbench', win32), true);
+  assert.equal(insidePath('C:\\site\\other', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('C:\\site\\workbench-2', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('D:\\site\\workbench\\runs', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('c:\\SITE\\Workbench\\..foo', 'C:\\site\\workbench', win32), true);
 });
