@@ -1182,9 +1182,18 @@ const OUTPUT_GRIDS = {
   'generic-separator-unicode-grid': 11940,
 };
 
+/**
+ * Grids of current Redactor outputs judged on both sides at every entry point, with their row counts: each input holds a
+ * live value the Redactor masks, so the check must flag it, and must accept the Redactor's output.
+ */
+const SEPARATOR_CLASS_GRIDS = {
+  'member-separator-class-grid': 10160,
+};
+
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
-  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
+  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
+    ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1252,6 +1261,33 @@ for (const [name, rows] of Object.entries(OUTPUT_GRIDS)) {
     assert.equal(pairs.length, rows, 'rows');
     assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
     assert.equal(outputsFlagged.length, 0, `${outputsFlagged.length} of ${rows} outputs flagged`);
+  });
+}
+
+for (const [name, rows] of Object.entries(SEPARATOR_CLASS_GRIDS)) {
+  test(`flags every input and accepts every Redactor output at every entry point, with any separator class character before a member's colon: ${name} (${rows} rows)`, () => {
+    // Between a member's closing quote and its colon, every whitespace, Unicode space separator, format and control
+    // character reads as a space does, for generic secret fields and JWK private members alike. The class is generated
+    // here from its Unicode categories, apart from the Redactor's, and the grid must hold every one of its characters.
+    const separators = [];
+    for (let c = 0; c <= 0x10FFFF; c++) {
+      if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(c);
+    }
+    assert.equal(separators.length, 254, 'separator class characters');
+    const pairs = grid(name);
+    assert.equal(pairs.length, rows, 'rows');
+    const inputs = pairs.map(([input]) => input).join('\n');
+    const absent = separators.filter(c => !inputs.includes(String.fromCodePoint(c)));
+    assert.deepEqual(absent.map(c => c.toString(16)), [], 'separator class characters no input holds raw');
+    const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+      invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+      findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+    const missed = pairs.filter(([input]) => !entryPoints(input).every(Boolean)).map(([input]) => input);
+    const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean)).map(([, out]) => out);
+    const valuesKept = pairs.filter(([, out]) => out.includes('c0ntr0lS3p'));
+    assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
+    assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${rows} inputs not flagged at every entry point`);
+    assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of ${rows} outputs flagged`);
   });
 }
 
