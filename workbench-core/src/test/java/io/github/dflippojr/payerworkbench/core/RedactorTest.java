@@ -1940,6 +1940,62 @@ class RedactorTest {
     }
 
     @Test
+    void readsEveryControlCharacterBeforeAMembersColonAsASeparatorForSecretFieldsAndJwkPrivateMembers() {
+        // Between a member's closing quote and its colon, every control character (Unicode category Cc, generated from
+        // the category so the whole class is covered) reads as a separator, as a space does: a generic secret field's
+        // value and a JWK private member's value are masked with any of them there, spelled raw or, inside a JSON
+        // string, as a unicode escape, at JSON-in-string levels 0 to 2, braced or after prose, and with the same
+        // character between the JWK's kty name and its colon too. Each text goes through redact and through
+        // redactTree, as a string and as a map value.
+        List<Integer> controls = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            if (Character.getType(c) == Character.CONTROL) {
+                controls.add(c);
+            }
+        }
+        assertEquals(65, controls.size());
+        String value = "c0ntr0lS3p";
+        List<String> generic = List.of("password", "client_secret", "access_token", "api_key", "apiKey");
+        List<String> jwkPrivate = List.of("d", "p", "q", "dp", "dq", "qi", "oth", "k");
+        List<String> fields = new ArrayList<>();
+        for (String name : generic) {
+            fields.add("{\"" + name + "\"@SEP@:\"" + value + "\"}");
+        }
+        for (String name : jwkPrivate) {
+            String kty = name.equals("k") ? "oct" : "RSA";
+            String extra = name.equals("k") ? "" : "\"n\":\"bW9k\",";
+            fields.add("{\"kty\":\"" + kty + "\"," + extra + "\"" + name + "\"@SEP@:\"" + value + "\"}");
+            fields.add("{\"kty\"@SEP@:\"" + kty + "\"," + extra + "\"" + name + "\"@SEP@:\"" + value + "\"}");
+            fields.add("{\"" + name + "\"@SEP@:\"" + value + "\"," + extra + "\"kty\":\"" + kty + "\"}");
+        }
+        List<String> wrong = new ArrayList<>();
+        int texts = 0;
+        for (int control : controls) {
+            for (String field : fields) {
+                for (int level = 0; level <= 2; level++) {
+                    for (String prose : List.of("", "the payer sent ")) {
+                        for (boolean escaped : level == 0 ? List.of(false) : List.of(false, true)) {
+                            String spelled = escaped ? escapedAtLevel(control, level) : String.valueOf((char) control);
+                            String in = prose + atLevel(field, level).replace("@SEP@", spelled);
+                            texts++;
+                            boolean kept = Redactor.redact(in).contains(value)
+                                    || String.valueOf(Redactor.redactTree(in)).contains(value)
+                                    || String.valueOf(Redactor.redactTree(Map.of("body", in))).contains(value);
+                            if (kept) {
+                                wrong.add(String.format("U+%04X level %d: %s", control, level, in));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(65 * fields.size() * 10, texts);
+        int total = texts;
+        assertEquals(List.of(), wrong, () -> wrong.size() + " of " + total + " texts keep the value, first: "
+                + wrong.subList(0, Math.min(5, wrong.size())));
+    }
+
+    @Test
     void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
         // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
         // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is
