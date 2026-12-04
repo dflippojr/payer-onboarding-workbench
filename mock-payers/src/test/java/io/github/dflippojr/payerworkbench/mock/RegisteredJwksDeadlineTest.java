@@ -143,6 +143,18 @@ class RegisteredJwksDeadlineTest {
         assertEquals(2, server.requests.get());
     }
 
+    @Test
+    void requestThatCannotBeSentFailsFastEveryTime() {
+        RegisteredJwks verifier = new RegisteredJwks(Map.of(ISSUER, URI.create("ftp://127.0.0.1/jwks.json")),
+                message -> new MockPayer.HttpError(401, "invalid_client", message), Duration.ofSeconds(30));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            MockPayer.HttpError error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a")));
+            assertTrue(error.getMessage().startsWith("Could not fetch JWKS for iss 'client' from ftp://127.0.0.1/jwks.json: "),
+                    error.getMessage());
+        }
+    }
+
     private RegisteredJwks verifier(Duration deadline) {
         return new RegisteredJwks(Map.of(ISSUER, server.url()),
                 message -> new MockPayer.HttpError(401, "invalid_client", message), deadline);
