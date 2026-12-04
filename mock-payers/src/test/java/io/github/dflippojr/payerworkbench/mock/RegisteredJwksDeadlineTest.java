@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -139,10 +140,15 @@ class RegisteredJwksDeadlineTest {
     void fetchAfterATimedOutFetchStartsAfresh() throws Exception {
         server = new SlowJwksServer(jwks("kid-a", keyA));
         server.stall = true;
-        RegisteredJwks verifier = verifier(DEADLINE);
+        AtomicLong nanos = new AtomicLong();
+        RegisteredJwks verifier = new RegisteredJwks(Map.of(ISSUER, server.url()),
+                message -> new MockPayer.HttpError(401, "invalid_client", message),
+                new RegisteredJwks.Options().deadline(DEADLINE).nanoClock(nanos::get));
         assertTimeoutPreemptively(WITHIN_DEADLINE,
                 () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a")));
 
+        // Past any retry pause after the failed fetch.
+        nanos.addAndGet(Duration.ofMinutes(2).toNanos());
         server.stall = false;
         assertTimeoutPreemptively(WITHIN_DEADLINE, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a"));
         assertEquals(2, server.requests.get());
@@ -156,7 +162,8 @@ class RegisteredJwksDeadlineTest {
         }
         URI url = URI.create("http://127.0.0.1:" + port + "/jwks.json");
         RegisteredJwks verifier = new RegisteredJwks(Map.of(ISSUER, url),
-                message -> new MockPayer.HttpError(401, "invalid_client", message), Duration.ofSeconds(30));
+                message -> new MockPayer.HttpError(401, "invalid_client", message),
+                new RegisteredJwks.Options().deadline(Duration.ofSeconds(30)));
         MockPayer.HttpError error = assertTimeoutPreemptively(Duration.ofSeconds(10),
                 () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a")));
         assertTrue(error.getMessage().startsWith("Could not fetch JWKS for iss 'client' from " + url + ": "),
@@ -166,7 +173,8 @@ class RegisteredJwksDeadlineTest {
     @Test
     void requestThatCannotBeSentFailsFastEveryTime() {
         RegisteredJwks verifier = new RegisteredJwks(Map.of(ISSUER, URI.create("ftp://127.0.0.1/jwks.json")),
-                message -> new MockPayer.HttpError(401, "invalid_client", message), Duration.ofSeconds(30));
+                message -> new MockPayer.HttpError(401, "invalid_client", message),
+                new RegisteredJwks.Options().deadline(Duration.ofSeconds(30)));
         for (int attempt = 0; attempt < 2; attempt++) {
             MockPayer.HttpError error = assertTimeoutPreemptively(Duration.ofSeconds(5),
                     () -> assertThrows(MockPayer.HttpError.class, () -> verifier.verify(jwt("kid-a", keyA), ISSUER, "kid-a")));
@@ -177,7 +185,8 @@ class RegisteredJwksDeadlineTest {
 
     private RegisteredJwks verifier(Duration deadline) {
         return new RegisteredJwks(Map.of(ISSUER, server.url()),
-                message -> new MockPayer.HttpError(401, "invalid_client", message), deadline);
+                message -> new MockPayer.HttpError(401, "invalid_client", message),
+                new RegisteredJwks.Options().deadline(deadline));
     }
 
     private static String jwks(String keyId, KeyPair keyPair) {

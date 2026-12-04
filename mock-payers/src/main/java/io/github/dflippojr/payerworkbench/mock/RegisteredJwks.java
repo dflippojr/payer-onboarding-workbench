@@ -12,14 +12,22 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.text.ParseException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 /**
  * Verifies against registered URLs only; untrusted JWT jku headers are never followed.
@@ -29,24 +37,86 @@ import java.util.function.Function;
  * never waits on a refresh.
  */
 final class RegisteredJwks {
+
+    /** Largest JWK Set response body read. */
+    static final int MAX_BODY_BYTES = 256 * 1024;
+    /** Most keys accepted in one JWK Set. */
+    static final int MAX_KEYS = 64;
+    /** Largest key accepted, in bits (an RSA modulus, an EC curve). */
+    static final int MAX_KEY_BITS = 8192;
+
+    /** Parses fetched key sets off the callers' threads; small and bounded, its threads never keep the JVM alive. */
+    private static final Executor SHARED_PARSE_EXECUTOR = parseExecutor();
+
+    /** Sends one JWKS request; the returned future is cancelled when the fetch runs out of time. */
+    interface Transport {
+        CompletableFuture<Fetched> send(URI url, Duration timeout, int maxBodyBytes);
+    }
+
+    /** One JWKS response: its status and, for a 200, its body. */
+    record Fetched(int status, String body) {
+    }
+
+    /** Runs a task once after a delay. */
+    interface Scheduler {
+        void schedule(Duration delay, Runnable task);
+    }
+
+    /** Timing, limits and plumbing; the defaults are the production values. */
+    static final class Options {
+        Duration deadline = Duration.ofSeconds(5);
+        Duration missRefreshInterval = Duration.ofSeconds(30);
+        Duration failureBackoff = Duration.ofSeconds(1);
+        Duration maxFailureBackoff = Duration.ofMinutes(1);
+        Duration maxAge = Duration.ofMinutes(5);
+        int maxBodyBytes = MAX_BODY_BYTES;
+        int maxKeys = MAX_KEYS;
+        int maxKeyBits = MAX_KEY_BITS;
+        LongSupplier nanoClock = System::nanoTime;
+        Scheduler scheduler = (delay, task) ->
+                CompletableFuture.delayedExecutor(delay.toNanos(), TimeUnit.NANOSECONDS).execute(task);
+        Executor parseExecutor = SHARED_PARSE_EXECUTOR;
+        Transport transport;
+        /** Runs after a fetched set is parsed and before it is published; a test seam. */
+        Consumer<String> beforePublish = issuer -> { };
+
+        Options deadline(Duration value) { deadline = value; return this; }
+        Options missRefreshInterval(Duration value) { missRefreshInterval = value; return this; }
+        Options failureBackoff(Duration first, Duration max) { failureBackoff = first; maxFailureBackoff = max; return this; }
+        Options maxAge(Duration value) { maxAge = value; return this; }
+        Options nanoClock(LongSupplier value) { nanoClock = value; return this; }
+        Options scheduler(Scheduler value) { scheduler = value; return this; }
+        Options parseExecutor(Executor value) { parseExecutor = value; return this; }
+        Options transport(Transport value) { transport = value; return this; }
+        Options beforePublish(Consumer<String> value) { beforePublish = value; return this; }
+    }
+
     private final Map<String, URI> jwksUrls;
     private final Map<String, JWKSet> jwksCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JWKSet>> inFlight = new ConcurrentHashMap<>();
-    private final HttpClient httpClient;
     private final Duration fetchDeadline;
+    private final Scheduler scheduler;
+    private final Transport transport;
+    private final Consumer<String> beforePublish;
+    private final int maxBodyBytes;
     private final Function<String, MockPayer.HttpError> rejected;
 
     RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected) {
-        this(urls, rejected, Duration.ofSeconds(5));
+        this(urls, rejected, new Options());
     }
 
-    RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected, Duration fetchDeadline) {
+    RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected, Options options) {
         this.jwksUrls = Map.copyOf(urls);
         this.rejected = rejected;
-        this.fetchDeadline = fetchDeadline;
-        this.httpClient = HttpClient.newBuilder().connectTimeout(fetchDeadline).build();
+        this.fetchDeadline = options.deadline;
+        this.scheduler = Objects.requireNonNull(options.scheduler, "scheduler");
+        this.beforePublish = Objects.requireNonNull(options.beforePublish, "beforePublish");
+        this.maxBodyBytes = options.maxBodyBytes;
+        this.transport = options.transport != null ? options.transport : httpTransport(options.deadline);
     }
+
     private MockPayer.HttpError rejected(String message) { return rejected.apply(message); }
+
     void verify(SignedJWT jwt, String issuer, String keyId) {
         JWKSet cached = jwksCache.get(issuer);
         JWK key = cached == null ? null : cached.getKeyByKeyId(keyId);
@@ -64,6 +134,12 @@ final class RegisteredJwks {
         } catch (JOSEException e) {
             throw rejected("JWT signature could not be checked with kid '" + keyId + "': " + e.getMessage());
         }
+    }
+
+    /** The kids in the issuer's cached key set, in order; empty when none is cached. */
+    List<String> cachedKeyIds(String issuer) {
+        JWKSet cached = jwksCache.get(issuer);
+        return cached == null ? List.of() : cached.getKeys().stream().map(JWK::getKeyID).toList();
     }
 
     /** Joins the issuer's in-flight fetch, or starts one, and waits for it no longer than the fetch deadline. */
@@ -102,10 +178,8 @@ final class RegisteredJwks {
      */
     private void startFetch(String issuer, CompletableFuture<JWKSet> result) {
         URI url = jwksUrls.get(issuer);
-        CompletableFuture<HttpResponse<String>> exchange = httpClient.sendAsync(
-                HttpRequest.newBuilder(url).timeout(fetchDeadline).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
-        CompletableFuture.delayedExecutor(fetchDeadline.toNanos(), TimeUnit.NANOSECONDS).execute(() -> {
+        CompletableFuture<Fetched> exchange = transport.send(url, fetchDeadline, maxBodyBytes);
+        scheduler.schedule(fetchDeadline, () -> {
             if (result.completeExceptionally(timedOut(issuer))) {
                 exchange.cancel(true);
             }
@@ -119,18 +193,19 @@ final class RegisteredJwks {
         });
     }
 
-    private JWKSet parse(String issuer, URI url, HttpResponse<String> response, Throwable failure) {
+    private JWKSet parse(String issuer, URI url, Fetched response, Throwable failure) {
         if (failure != null) {
             Throwable cause = failure instanceof CompletionException && failure.getCause() != null
                     ? failure.getCause() : failure;
             throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url + ": " + cause.getMessage());
         }
-        if (response.statusCode() != 200) {
+        if (response.status() != 200) {
             throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url
-                    + ": HTTP " + response.statusCode());
+                    + ": HTTP " + response.status());
         }
         try {
             JWKSet jwks = JWKSet.parse(response.body());
+            beforePublish.accept(issuer);
             jwksCache.put(issuer, jwks);
             return jwks;
         } catch (ParseException e) {
@@ -141,5 +216,35 @@ final class RegisteredJwks {
     private MockPayer.HttpError timedOut(String issuer) {
         return rejected("Could not fetch JWKS for iss '" + issuer + "' from " + jwksUrls.get(issuer)
                 + ": no complete response within " + fetchDeadline.toMillis() + " ms");
+    }
+
+    /**
+     * Sends with the JDK client. Cancelling the returned future cancels the exchange itself, so a response still
+     * streaming its body is abandoned too.
+     */
+    private static Transport httpTransport(Duration connectTimeout) {
+        HttpClient client = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
+        return (url, timeout, maxBodyBytes) -> {
+            CompletableFuture<HttpResponse<String>> exchange = client.sendAsync(
+                    HttpRequest.newBuilder(url).timeout(timeout).GET().build(), HttpResponse.BodyHandlers.ofString());
+            CompletableFuture<Fetched> fetched = exchange.thenApply(r -> new Fetched(r.statusCode(), r.body()));
+            fetched.whenComplete((response, failure) -> {
+                if (failure instanceof CancellationException) {
+                    exchange.cancel(true);
+                }
+            });
+            return fetched;
+        };
+    }
+
+    private static Executor parseExecutor() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64),
+                task -> {
+                    Thread thread = new Thread(task, "jwks-parse");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 }
