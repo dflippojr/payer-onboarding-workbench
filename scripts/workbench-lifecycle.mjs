@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync } from 'node:fs';
+import { refuseLinkedPath } from './vendor-into-site.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -128,6 +129,8 @@ export function createWorkbench(skipBuild) {
   }
   // args are extra application arguments, e.g. --workbench.custom-endpoints.enabled=true.
   async function start(jar, log, args = []) {
+    // The log sits in a folder the caller just made; refuse a link at it or on the way to it.
+    refuseLinkedPath(log, root);
     const fd = openSync(log, 'w');
     console.log('==> Starting the workbench on a free port');
     const java = javaBin();
