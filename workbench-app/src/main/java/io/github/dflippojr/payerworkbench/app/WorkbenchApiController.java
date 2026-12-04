@@ -7,6 +7,7 @@ import io.github.dflippojr.payerworkbench.mock.Fault;
 import io.github.dflippojr.payerworkbench.mock.MockPayer;
 import io.github.dflippojr.payerworkbench.samples.SampleCatalog;
 import io.github.dflippojr.payerworkbench.samples.SampleMetadata;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -26,6 +27,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
@@ -169,11 +171,11 @@ public class WorkbenchApiController {
      * the status and the message, so the answer and the audit trail can't disagree.
      */
     @ExceptionHandler(RunRejection.class)
-    ResponseEntity<ProblemDetail> rejected(RunRejection e) {
+    ResponseEntity<ProblemDetail> rejected(RunRejection e, HttpServletRequest request) {
         AuditContext audit = AuditContext.current();
         if (audit != null) { audit.reasonCode = e.reasonCode(); }
         return ResponseEntity.status(e.status()).headers(e.headers())
-                .body(ProblemDetail.forStatusAndDetail(e.status(), e.getMessage()));
+                .body(problem(e.status(), e.getMessage(), request));
     }
 
     /**
@@ -181,13 +183,23 @@ public class WorkbenchApiController {
      * {@link AuditRequestFilter} audits as {@code invalid_body}.
      */
     @ExceptionHandler(IllegalArgumentException.class)
-    ProblemDetail badRequest(IllegalArgumentException e) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
+    ProblemDetail badRequest(IllegalArgumentException e, HttpServletRequest request) {
+        return problem(HttpStatus.BAD_REQUEST, e.getMessage(), request);
     }
 
     /** A run body that can't be bound. {@link AuditRequestFilter} audits the 400 as {@code invalid_body}. */
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    ProblemDetail unreadableBody(HttpMessageNotReadableException e) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, RunBodyProblem.describe(e.getCause()));
+    ProblemDetail unreadableBody(HttpMessageNotReadableException e, HttpServletRequest request) {
+        return problem(HttpStatus.BAD_REQUEST, RunBodyProblem.describe(e.getCause()), request);
+    }
+
+    /**
+     * A problem detail whose {@code instance} is the request path. Set here rather than left to the framework,
+     * which stopped filling it in for handler-returned problem details in Spring Boot 4.2.
+     */
+    private static ProblemDetail problem(HttpStatus status, String detail, HttpServletRequest request) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
+        problem.setInstance(URI.create(request.getRequestURI()));
+        return problem;
     }
 }
