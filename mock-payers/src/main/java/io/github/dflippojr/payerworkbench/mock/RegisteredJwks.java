@@ -21,12 +21,19 @@ import java.util.function.Function;
 final class RegisteredJwks {
     private final Map<String, URI> jwksUrls;
     private final Map<String, JWKSet> jwksCache = new ConcurrentHashMap<>();
-    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final HttpClient httpClient;
+    private final Duration fetchDeadline;
     private final Function<String, MockPayer.HttpError> rejected;
 
     RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected) {
+        this(urls, rejected, Duration.ofSeconds(5));
+    }
+
+    RegisteredJwks(Map<String, URI> urls, Function<String, MockPayer.HttpError> rejected, Duration fetchDeadline) {
         this.jwksUrls = Map.copyOf(urls);
         this.rejected = rejected;
+        this.fetchDeadline = fetchDeadline;
+        this.httpClient = HttpClient.newBuilder().connectTimeout(fetchDeadline).build();
     }
     private MockPayer.HttpError rejected(String message) { return rejected.apply(message); }
     void verify(SignedJWT jwt, String issuer, String keyId) {
@@ -53,7 +60,7 @@ final class RegisteredJwks {
         URI url = jwksUrls.get(issuer);
         try {
             HttpResponse<String> response = httpClient.send(
-                    HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(5)).GET().build(),
+                    HttpRequest.newBuilder(url).timeout(fetchDeadline).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw rejected("Could not fetch JWKS for iss '" + issuer + "' from " + url
