@@ -104,6 +104,9 @@ final class RegisteredJwks {
     /** One entry per registered issuer, made up front, so an unregistered {@code iss} never creates any state. */
     private final Map<String, IssuerKeys> issuers;
     private final Duration fetchDeadline;
+    private final long missRefreshIntervalNanos;
+    private final long failureBackoffNanos;
+    private final long maxFailureBackoffNanos;
     private final LongSupplier nanoClock;
     private final Scheduler scheduler;
     private final Executor parseExecutor;
@@ -124,6 +127,9 @@ final class RegisteredJwks {
         this.issuers = Map.copyOf(byIssuer);
         this.rejected = rejected;
         this.fetchDeadline = options.deadline;
+        this.missRefreshIntervalNanos = options.missRefreshInterval.toNanos();
+        this.failureBackoffNanos = options.failureBackoff.toNanos();
+        this.maxFailureBackoffNanos = options.maxFailureBackoff.toNanos();
         this.nanoClock = Objects.requireNonNull(options.nanoClock, "nanoClock");
         this.scheduler = Objects.requireNonNull(options.scheduler, "scheduler");
         this.parseExecutor = Objects.requireNonNull(options.parseExecutor, "parseExecutor");
@@ -162,7 +168,15 @@ final class RegisteredJwks {
         }
     }
 
-    /** The key from the cached set, or else from the issuer's fetch in flight, joined or started here. */
+    /**
+     * The key from the cached set, or else from the issuer's fetch in flight, joined or started here; null when the
+     * cached set lacks the kid and no refresh is allowed yet.
+     *
+     * <p>A kid missing from a cached set (the client may have rotated keys) refreshes it at most once per
+     * {@code missRefreshInterval}; the first such refresh after the set was fetched is always allowed. After a failed
+     * fetch no new one starts until a backoff that doubles with each consecutive failure has passed: meanwhile a kid
+     * missing from a cached set is simply not found, and with no set the last failure is repeated.
+     */
     private JWK lookup(IssuerKeys state, String keyId) {
         Fetch fetch;
         boolean start = false;
@@ -171,10 +185,24 @@ final class RegisteredJwks {
             if (cached != null) {
                 return cached;
             }
-            // Not fetched yet, or the client may have rotated keys since we cached its JWKS.
             fetch = state.current;
             if (fetch == null) {
-                fetch = new Fetch(nanoClock.getAsLong() + fetchDeadline.toNanos());
+                long now = nanoClock.getAsLong();
+                boolean miss = state.keys != null;
+                if (state.lastFailure != null && now - state.retryAt < 0) {
+                    if (miss) {
+                        return null;
+                    }
+                    throw state.lastFailure;
+                }
+                if (miss && state.missRefreshed && now - state.lastMissRefreshAt < missRefreshIntervalNanos) {
+                    return null;
+                }
+                if (miss) {
+                    state.missRefreshed = true;
+                    state.lastMissRefreshAt = now;
+                }
+                fetch = new Fetch(now + fetchDeadline.toNanos());
                 state.current = fetch;
                 start = true;
             }
@@ -260,6 +288,12 @@ final class RegisteredJwks {
             }
             if (error == null) {
                 state.keys = parsed;
+                state.lastFailure = null;
+                state.failures = 0;
+            } else {
+                state.lastFailure = error;
+                state.failures++;
+                state.retryAt = nanoClock.getAsLong() + backoff(state.failures);
             }
         }
         if (error == null) {
@@ -267,6 +301,15 @@ final class RegisteredJwks {
         } else {
             fetch.result.completeExceptionally(error);
         }
+    }
+
+    /** The pause after the given number of consecutive failures: the first backoff, doubled each time, capped. */
+    private long backoff(int failures) {
+        long pause = failureBackoffNanos;
+        for (int i = 1; i < failures && pause < maxFailureBackoffNanos; i++) {
+            pause *= 2;
+        }
+        return Math.min(pause, maxFailureBackoffNanos);
     }
 
     private JWKSet parse(IssuerKeys state, Fetched response, Throwable failure) {
@@ -336,6 +379,13 @@ final class RegisteredJwks {
         JWKSet keys;
         /** The issuer's current fetch: the only one that may publish, and only before its deadline. */
         Fetch current;
+        /** Whether a refresh for a missing kid has started, and when the latest one did. */
+        boolean missRefreshed;
+        long lastMissRefreshAt;
+        /** The latest fetch's failure, null after a success; no fetch starts again before {@code retryAt}. */
+        MockPayer.HttpError lastFailure;
+        int failures;
+        long retryAt;
 
         IssuerKeys(String issuer, URI url) {
             this.issuer = issuer;
