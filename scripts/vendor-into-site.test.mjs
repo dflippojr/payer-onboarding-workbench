@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { vendor } from './vendor-into-site.mjs';
+import './vendor-destination.test.mjs';
 
 const script = join(import.meta.dirname, 'vendor-into-site.mjs');
 const PUBLISHED = 'aaaaaaaaaaaa';
