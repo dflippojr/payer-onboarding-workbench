@@ -1,7 +1,7 @@
 // Filesystem-only destination safety regressions; no network or server required.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { vendor } from './vendor-into-site.mjs';
@@ -45,6 +45,11 @@ test('vendor preflights resolved destination paths before any cleanup or copying
     ['output ancestor inside the source', ({ target, dist }) => {
       symlinkSync(join(dist, 'assets'), join(target, 'assets'), directoryLink);
     }],
+    ['output ancestor leaves the destination before a later link returns', ({ target, outside }) => {
+      mkdirSync(join(target, 'safe'));
+      symlinkSync(join(target, 'safe'), join(outside, 'nested'), directoryLink);
+      symlinkSync(outside, join(target, 'assets'), directoryLink);
+    }],
     ['existing output file outside the destination', ({ target, outside }) => {
       symlinkSync(join(outside, 'marker.json'), join(target, 'manifest.json'), 'file');
     }],
@@ -54,8 +59,14 @@ test('vendor preflights resolved destination paths before any cleanup or copying
     ['stale run file outside the destination', ({ target, outside }) => {
       symlinkSync(join(outside, 'marker.json'), join(target, 'runs', 'linked.json'), 'file');
     }],
+    ['stale run file inside the source', ({ target, dist }) => {
+      symlinkSync(join(dist, 'manifest.json'), join(target, 'runs', 'linked.json'), 'file');
+    }],
     ['dangling output link outside the destination', ({ target, outside }) => {
       symlinkSync(join(outside, 'missing.json'), join(target, 'manifest.json'), 'file');
+    }],
+    ['dangling output ancestor outside the destination', ({ target, outside }) => {
+      symlinkSync(join(outside, 'missing'), join(target, 'assets'), directoryLink);
     }],
     ['source reached through an ancestor alias', fixture => {
       const alias = join(fixture.home, 'source-alias');
@@ -86,4 +97,36 @@ test('vendor preflights resolved destination paths before any cleanup or copying
       assert.match(error?.message ?? '', /Refusing.*destination|Refusing to vendor into/, 'must clearly refuse the unsafe destination');
     });
   }
+});
+
+test('vendor creates missing destination ancestors and cleans only stale replay JSON on repeat runs', () => {
+  const home = mkdtempSync(join(work, 'ordinary-'));
+  const dist = join(home, 'bundle');
+  const target = join(home, 'new', 'site', 'workbench');
+  mkdirSync(join(dist, 'runs'), { recursive: true });
+  writeFileSync(join(dist, 'manifest.json'), manifest(PUBLISHED));
+  writeFileSync(join(dist, 'runs', 'new.json'), 'new replay');
+  assert.equal(vendor(dist, target), 2);
+  writeFileSync(join(target, 'runs', 'stale.json'), 'stale replay');
+  writeFileSync(join(target, 'runs', 'keep.txt'), 'site run notes');
+  writeFileSync(join(target, 'keep.txt'), 'site file');
+  assert.equal(vendor(dist, target), 2);
+  assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest(PUBLISHED));
+  assert.equal(readFileSync(join(target, 'runs', 'new.json'), 'utf8'), 'new replay');
+  assert.equal(readFileSync(join(target, 'runs', 'keep.txt'), 'utf8'), 'site run notes');
+  assert.equal(readFileSync(join(target, 'keep.txt'), 'utf8'), 'site file');
+  assert.ok(!existsSync(join(target, 'runs', 'stale.json')));
+});
+
+test('vendor accepts directory links whose resolved paths stay inside the destination', () => {
+  const home = mkdtempSync(join(work, 'internal-link-'));
+  const dist = join(home, 'bundle');
+  const target = join(home, 'site');
+  mkdirSync(join(dist, 'runs'), { recursive: true });
+  mkdirSync(join(target, 'stored-runs'), { recursive: true });
+  writeFileSync(join(dist, 'manifest.json'), manifest(PUBLISHED));
+  writeFileSync(join(dist, 'runs', 'new.json'), 'new replay');
+  symlinkSync(join(target, 'stored-runs'), join(target, 'runs'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(vendor(dist, target), 2);
+  assert.equal(readFileSync(join(target, 'stored-runs', 'new.json'), 'utf8'), 'new replay');
 });

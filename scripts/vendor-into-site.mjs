@@ -10,9 +10,9 @@
 // the GitHub API only. This script needs nothing but Node 22+ and tar, so a website repository
 // can run a copy of it without building this project.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
@@ -26,10 +26,32 @@ const inside = (child, parent) => {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
+// Resolve existing ancestors even when the destination has not been created yet.
+// A dangling link is an existing entry, not a missing directory: fail closed.
+function destinationLocation(path) {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT' || lstatSync(path, { throwIfNoEntry: false })) throw error;
+    return join(destinationLocation(dirname(path)), basename(path));
+  }
+}
+
 /** Copies every file under dist into target, after removing the target's runs/*.json. Returns the file count. */
 export function vendor(dist, target) {
+  dist = resolve(dist);
+  target = resolve(target);
   if (!existsSync(join(dist, 'manifest.json'))) throw new Error(`No bundle in ${dist}: it has no manifest.json.`);
-  if (inside(target, dist) || inside(root, target)) {
+  const sourceLocation = realpathSync(dist);
+  const locate = path => {
+    try {
+      return destinationLocation(path);
+    } catch (error) {
+      throw new Error(`Refusing destination path ${path}: cannot resolve its real location (${error.code}).`);
+    }
+  };
+  const targetLocation = locate(target);
+  if (inside(targetLocation, sourceLocation) || inside(realpathSync(root), targetLocation)) {
     throw new Error(`Refusing to vendor into ${target}: pick a folder outside the bundle that does not contain this repository.`);
   }
   const files = [];
@@ -45,12 +67,33 @@ export function vendor(dist, target) {
       else throw new Error(`Refusing ${p}: bundle may contain only regular files and directories.`);
     }
   })(dist);
-  const runsDir = join(target, 'runs');
-  if (existsSync(runsDir)) {
-    for (const name of readdirSync(runsDir).filter(n => n.endsWith('.json'))) {
-      rmSync(join(runsDir, name));
+
+  // Preflight the complete operation before removing even one stale run. Check
+  // every prefix, not just the leaf: an intermediate link must not leave the
+  // target, even if a later link would lead back in. realpath also covers junctions.
+  const checked = new Set();
+  const checkDestination = path => {
+    const rel = relative(target, path);
+    let ancestor = target;
+    for (const name of rel.split(sep).filter(Boolean)) {
+      ancestor = join(ancestor, name);
+      if (checked.has(ancestor)) continue;
+      const location = locate(ancestor);
+      if (!inside(location, targetLocation) || inside(location, sourceLocation)) {
+        throw new Error(`Refusing destination path ${ancestor}: resolves outside the destination or into the source bundle (${location}).`);
+      }
+      checked.add(ancestor);
     }
-  }
+  };
+  const runsDir = join(target, 'runs');
+  checkDestination(runsDir);
+  const staleRuns = existsSync(runsDir)
+    ? readdirSync(runsDir).filter(n => n.endsWith('.json')).map(name => join(runsDir, name))
+    : [];
+  for (const path of staleRuns) checkDestination(path);
+  for (const file of files) checkDestination(join(target, file));
+
+  for (const path of staleRuns) rmSync(path);
   for (const file of files) {
     mkdirSync(resolve(target, file, '..'), { recursive: true });
     copyFileSync(join(dist, file), join(target, file));
