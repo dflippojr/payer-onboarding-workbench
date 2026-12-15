@@ -41,7 +41,8 @@ import org.junit.jupiter.api.Test;
  * verifier and endpoint, so every run makes its own request; the outcomes of all runs are counted and checked
  * together.
  *
- * <p>No body is read: the client never opens the stream's flow-control window, and a stream left open is reset at
+ * <p>No body is read: given a body larger than half the stream's flow-control window, which a client reading it
+ * must open again, the client resets the stream instead and never opens the window. A stream left open is reset at
  * once rather than at the deadline. Over HTTP/2 the client keeps the connection for later requests, so release is
  * checked per stream: a later fetch is a new stream and gets its own status.
  */
@@ -66,6 +67,21 @@ class RegisteredJwksHttp2ErrorResponseTest {
     }
 
     @Test
+    void errorResponseWithABodyOverHalfTheStreamWindowIsNotReadOverHttp2() throws Exception {
+        try (H2cErrorServer server = H2cErrorServer.withBodyOverHalfTheWindow(500)) {
+            assertEquals("HTTP 500", fetchOnce(verifier(server, Duration.ofSeconds(1)), server));
+
+            assertTrue(server.firstStreamSettled.await(WITHIN.toMillis(), TimeUnit.MILLISECONDS),
+                    "the client reset stream 1 or opened its window");
+            assertTrue(server.streamWindow > 0, "the client advertised a stream window");
+            assertEquals(Set.of(), server.windowUpdatedStreams(), "streams whose body the client read");
+            assertEquals(Set.of(1), server.awaitResets(1), "streams the client reset");
+            assertTrue(server.bodyWritten < server.bodyPlanned,
+                    "body bytes written " + server.bodyWritten + " of " + server.bodyPlanned);
+        }
+    }
+
+    @Test
     void aFetchAfterAnErrorResponseUsesANewStreamAndFailsWithItsStatusOverHttp2() throws Exception {
         try (H2cErrorServer server = new H2cErrorServer(503, false)) {
             RegisteredJwks verifier = verifier(server, Duration.ofMillis(1));
@@ -80,7 +96,6 @@ class RegisteredJwksHttp2ErrorResponseTest {
             assertEquals(2, streams.size(), "streams answered: " + streams);
             assertEquals(2, new HashSet<>(streams).size(), "each fetch had its own stream: " + streams);
             assertEquals(new HashSet<>(streams), server.awaitResets(streams.size()), "every stream answered was reset");
-            assertEquals(Set.of(), server.windowUpdatedStreams(), "streams whose body the client read");
         }
     }
 
@@ -99,7 +114,6 @@ class RegisteredJwksHttp2ErrorResponseTest {
                     assertTrue(resetAfter < DEADLINE.toNanos(),
                             "stream reset " + Duration.ofNanos(resetAfter).toMillis() + " ms after the headers");
                 }
-                assertEquals(Set.of(), server.windowUpdatedStreams(), "streams whose body the client read");
             }
         }
         assertEquals(Map.of("HTTP 500", RUNS), outcomes, "outcomes over " + RUNS + " runs");
@@ -141,6 +155,10 @@ class RegisteredJwksHttp2ErrorResponseTest {
      * the client opens, with a status and one DATA frame, ending the stream or leaving it open. It reads the client's
      * frames until the client closes or the endpoint is closed, and records the streams it answered, the streams the
      * client reset and the streams whose flow-control window the client opened.
+     *
+     * <p>{@link #withBodyOverHalfTheWindow} instead answers stream 1 with a body of three quarters of the stream window
+     * the client advertises, in frames of the default maximum size, and stops writing once the client resets the
+     * stream. A client that reads that much must send a WINDOW_UPDATE for the stream.
      */
     private static final class H2cErrorServer implements AutoCloseable {
 
@@ -153,10 +171,14 @@ class RegisteredJwksHttp2ErrorResponseTest {
         private static final int END_STREAM = 0x1;
         private static final int ACK = 0x1;
         private static final int END_HEADERS = 0x4;
+        private static final int SETTINGS_INITIAL_WINDOW_SIZE = 0x4;
+        private static final int DEFAULT_WINDOW = 65_535;
+        private static final int MAX_FRAME = 16_384;
 
         private final ServerSocket socket;
         private final int status;
         private final boolean bodyEnds;
+        private final boolean bodyOverHalfTheWindow;
         private volatile Socket connection;
         private final List<Integer> answered = new CopyOnWriteArrayList<>();
         private final Set<Integer> reset = ConcurrentHashMap.newKeySet();
@@ -169,10 +191,25 @@ class RegisteredJwksHttp2ErrorResponseTest {
         /** Counted down once the client's first bytes after the upgrade were read, or the connection ended. */
         final CountDownLatch prefaceRead = new CountDownLatch(1);
         final CountDownLatch firstStreamReset = new CountDownLatch(1);
+        /** Counted down when the client resets stream 1 or opens its window, whichever comes first. */
+        final CountDownLatch firstStreamSettled = new CountDownLatch(1);
+        /** The client's advertised stream window, and the body bytes planned and written, for the large body. */
+        volatile int streamWindow;
+        volatile long bodyPlanned;
+        volatile long bodyWritten;
 
         H2cErrorServer(int status, boolean bodyEnds) throws IOException {
+            this(status, bodyEnds, false);
+        }
+
+        static H2cErrorServer withBodyOverHalfTheWindow(int status) throws IOException {
+            return new H2cErrorServer(status, true, true);
+        }
+
+        private H2cErrorServer(int status, boolean bodyEnds, boolean bodyOverHalfTheWindow) throws IOException {
             this.status = status;
             this.bodyEnds = bodyEnds;
+            this.bodyOverHalfTheWindow = bodyOverHalfTheWindow;
             this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
             Thread handler = new Thread(this::serve, "h2c-error-jwks");
             handler.setDaemon(true);
@@ -194,10 +231,19 @@ class RegisteredJwksHttp2ErrorResponseTest {
                         .getBytes(StandardCharsets.US_ASCII));
                 out.write(frame(SETTINGS, 0, 0, new byte[0]));
                 headersSentAt = System.nanoTime();
-                answer(out, 1);
+                if (bodyOverHalfTheWindow) {
+                    answered.add(1);
+                    write(out, frame(HEADERS, END_HEADERS, 1, statusHeader()));
+                } else {
+                    answer(out, 1);
+                }
                 prefaceReceived = Arrays.equals(PREFACE, in.readNBytes(PREFACE.length));
                 prefaceRead.countDown();
-                readFrames(new DataInputStream(in), out);
+                DataInputStream frames = new DataInputStream(in);
+                if (bodyOverHalfTheWindow) {
+                    writeBodyOverHalfTheWindow(frames, out);
+                }
+                readFrames(frames, out);
             } catch (IOException e) {
                 // The client closed the connection or the endpoint was closed; either ends it.
             } finally {
@@ -207,33 +253,95 @@ class RegisteredJwksHttp2ErrorResponseTest {
 
         private void answer(OutputStream out, int stream) throws IOException {
             answered.add(stream);
-            out.write(frame(HEADERS, END_HEADERS, stream, statusHeader()));
-            out.write(frame(DATA, bodyEnds ? END_STREAM : 0, stream,
-                    "unavailable".getBytes(StandardCharsets.US_ASCII)));
-            out.flush();
+            write(out, frame(HEADERS, END_HEADERS, stream, statusHeader()),
+                    frame(DATA, bodyEnds ? END_STREAM : 0, stream, "unavailable".getBytes(StandardCharsets.US_ASCII)));
+        }
+
+        /**
+         * Reads the client's frames up to its SETTINGS, then writes three quarters of the stream window it advertised
+         * while another thread reads the client's frames, until the body is written or the client resets stream 1.
+         */
+        private void writeBodyOverHalfTheWindow(DataInputStream in, OutputStream out) throws IOException {
+            int window = 0;
+            while (window == 0) {
+                window = readFrame(in, out);
+            }
+            streamWindow = window;
+            bodyPlanned = window * 3L / 4;
+            Thread reader = new Thread(() -> {
+                try {
+                    readFrames(in, out);
+                } catch (IOException e) {
+                    // The client closed the connection or the endpoint was closed.
+                }
+            }, "h2c-error-jwks-frames");
+            reader.setDaemon(true);
+            reader.start();
+            byte[] chunk = new byte[MAX_FRAME];
+            long written = 0;
+            while (written < bodyPlanned && !reset.contains(1)) {
+                int size = (int) Math.min(MAX_FRAME, bodyPlanned - written);
+                boolean last = written + size == bodyPlanned;
+                write(out, frame(DATA, last ? END_STREAM : 0, 1, Arrays.copyOf(chunk, size)));
+                written += size;
+                bodyWritten = written;
+            }
         }
 
         private void readFrames(DataInputStream in, OutputStream out) throws IOException {
             while (true) {
-                int length = (in.readUnsignedByte() << 16) | (in.readUnsignedByte() << 8) | in.readUnsignedByte();
-                int type = in.readUnsignedByte();
-                int flags = in.readUnsignedByte();
-                int stream = in.readInt() & 0x7fffffff;
-                in.readNBytes(length);
-                if (type == SETTINGS && (flags & ACK) == 0) {
-                    out.write(frame(SETTINGS, ACK, 0, new byte[0]));
-                    out.flush();
-                } else if (type == HEADERS && stream > 1) {
-                    answer(out, stream);
-                } else if (type == WINDOW_UPDATE && stream != 0) {
-                    windowUpdated.add(stream);
-                } else if (type == RST_STREAM) {
-                    reset.add(stream);
-                    if (stream == 1) {
-                        resetAt = System.nanoTime();
-                        firstStreamReset.countDown();
-                    }
+                readFrame(in, out);
+            }
+        }
+
+        /** Reads and handles one frame; for the client's own SETTINGS, returns the stream window it sets, else 0. */
+        private int readFrame(DataInputStream in, OutputStream out) throws IOException {
+            int length = (in.readUnsignedByte() << 16) | (in.readUnsignedByte() << 8) | in.readUnsignedByte();
+            int type = in.readUnsignedByte();
+            int flags = in.readUnsignedByte();
+            int stream = in.readInt() & 0x7fffffff;
+            byte[] payload = in.readNBytes(length);
+            if (type == SETTINGS && (flags & ACK) == 0) {
+                write(out, frame(SETTINGS, ACK, 0, new byte[0]));
+                return initialWindow(payload);
+            } else if (type == HEADERS && stream > 1) {
+                answer(out, stream);
+            } else if (type == WINDOW_UPDATE && stream != 0) {
+                windowUpdated.add(stream);
+                if (stream == 1) {
+                    firstStreamSettled.countDown();
                 }
+            } else if (type == RST_STREAM) {
+                reset.add(stream);
+                if (stream == 1) {
+                    resetAt = System.nanoTime();
+                    firstStreamReset.countDown();
+                    firstStreamSettled.countDown();
+                }
+            }
+            return 0;
+        }
+
+        /** The SETTINGS_INITIAL_WINDOW_SIZE in a SETTINGS payload, or the protocol default when it is not set. */
+        private static int initialWindow(byte[] payload) {
+            int window = DEFAULT_WINDOW;
+            for (int at = 0; at + 6 <= payload.length; at += 6) {
+                int id = ((payload[at] & 0xff) << 8) | (payload[at + 1] & 0xff);
+                if (id == SETTINGS_INITIAL_WINDOW_SIZE) {
+                    window = ((payload[at + 2] & 0xff) << 24) | ((payload[at + 3] & 0xff) << 16)
+                            | ((payload[at + 4] & 0xff) << 8) | (payload[at + 5] & 0xff);
+                }
+            }
+            return window;
+        }
+
+        /** Writes whole frames; the body writer and the frame reader share the connection. */
+        private static void write(OutputStream out, byte[]... frames) throws IOException {
+            synchronized (out) {
+                for (byte[] frame : frames) {
+                    out.write(frame);
+                }
+                out.flush();
             }
         }
 
