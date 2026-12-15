@@ -33,6 +33,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -454,16 +455,36 @@ final class RegisteredJwks {
      * as its headers arrive: its body is not read at all, so neither its size nor a body that never finishes can hold
      * the fetch. Cancelling the returned future cancels the exchange itself, so a response still streaming its
      * body is abandoned too.
+     *
+     * <p>The status is recorded when the headers arrive, and a status other than 200 decides the outcome whether the
+     * exchange then completes or fails. Over HTTP/2, not reading the body resets the stream, and the client may fail
+     * the exchange for that reset before it completes it with the response; the status still stands.
      */
     private static Transport httpTransport(Duration connectTimeout) {
         HttpClient client = HttpClient.newBuilder().connectTimeout(connectTimeout).build();
         return (url, timeout, maxBodyBytes) -> {
+            AtomicInteger status = new AtomicInteger();
             CompletableFuture<HttpResponse<String>> exchange = client.sendAsync(
                     HttpRequest.newBuilder(url).timeout(timeout).GET().build(),
-                    info -> info.statusCode() == 200
-                            ? new CappedBody(maxBodyBytes, info.headers().firstValueAsLong("Content-Length").orElse(-1))
-                            : new UnreadBody());
-            CompletableFuture<Fetched> fetched = exchange.thenApply(r -> new Fetched(r.statusCode(), r.body()));
+                    info -> {
+                        status.set(info.statusCode());
+                        return info.statusCode() == 200
+                                ? new CappedBody(maxBodyBytes,
+                                        info.headers().firstValueAsLong("Content-Length").orElse(-1))
+                                : new UnreadBody();
+                    });
+            CompletableFuture<Fetched> fetched = exchange.handle((response, failure) -> {
+                int known = status.get();
+                if (known != 0 && known != 200) {
+                    return new Fetched(known, null);
+                }
+                if (failure != null) {
+                    throw failure instanceof CompletionException completion
+                            ? completion
+                            : new CompletionException(failure);
+                }
+                return new Fetched(response.statusCode(), response.body());
+            });
             fetched.whenComplete((response, failure) -> {
                 if (failure instanceof CancellationException) {
                     exchange.cancel(true);
