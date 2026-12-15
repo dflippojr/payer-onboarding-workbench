@@ -197,22 +197,22 @@ public final class Redactor {
     /** The {@code kty} member name, each letter also as a {@code \\u} escape; it starts at the opening quote. */
     private static final Pattern KTY_NAME = Pattern.compile("\"" + spelled("kty", false) + "\"");
 
-    /** The {@code kty} member that makes a JSON object a JWK; it starts at the name's opening quote. */
-    private static final Pattern JWK_TYPE = Pattern.compile(KTY_NAME.pattern() + "\\s*:");
-
     /** A JSON number, {@code true} or {@code false}: a secret-named field holding one is masked too. */
     private static final String JSON_SCALAR = "-?+\\d[\\d.eE+-]*+|true\\b|false\\b";
 
     /**
      * The characters that read as whitespace between a member's name and its colon, as the body of a regex character
      * class (#368): every character {@link Character#isWhitespace} or {@link Character#isSpaceChar} accepts,
-     * {@code U+0085}, and every Unicode format character. A space is one of them, and each of the others is read as a
-     * space is there.
+     * {@code U+0085}, every Unicode format character and every control character ({@code \\p{Cc}}). A space is one of
+     * them, and each of the others is read as a space is there.
      */
-    static final String SEPARATOR_CHARACTERS = "\\s\\p{Z}\\u0085\\p{Cf}\\u001C-\\u001F";
+    static final String SEPARATOR_CHARACTERS = "\\s\\p{Z}\\p{Cf}\\p{Cc}";
 
     /** Whitespace between a member's name and its colon: any of {@link #SEPARATOR_CHARACTERS}. */
     private static final String KEY_SPACE = "[" + SEPARATOR_CHARACTERS + "]*+";
+
+    /** The {@code kty} member that makes a JSON object a JWK; it starts at the name's opening quote. */
+    private static final Pattern JWK_TYPE = Pattern.compile(KTY_NAME.pattern() + KEY_SPACE + ":");
 
     /**
      * A JSON field and its string or scalar value; group 1 is the name, checked with
@@ -277,17 +277,17 @@ public final class Redactor {
             BACKSLASH + "\"" + spelled("kty", true) + BACKSLASH + "\"");
 
     /** {@link #JWK_TYPE} inside JSON embedded in a JSON string; it starts at the backslash. */
-    private static final Pattern EMBEDDED_JWK_TYPE = Pattern.compile(EMBEDDED_KTY_NAME.pattern() + EMBEDDED_SPACE + ":");
+    private static final Pattern EMBEDDED_JWK_TYPE = Pattern.compile(EMBEDDED_KTY_NAME.pattern() + EMBEDDED_KEY_SPACE + ":");
 
     /** The name of a {@link #JWK_PRIVATE_MEMBERS} field, each letter also as a {@code \\u} escape, through its colon. */
-    private static final Pattern JWK_PRIVATE_NAME = Pattern.compile("\"" + privateNames(false) + "\"\\s*:");
+    private static final Pattern JWK_PRIVATE_NAME = Pattern.compile("\"" + privateNames(false) + "\"" + KEY_SPACE + ":");
 
     /** Whitespace in JSON embedded in a JSON string ({@link #EMBEDDED_SPACE}), as a pattern of its own. */
     private static final Pattern SPACE_RUN = Pattern.compile(EMBEDDED_SPACE);
 
     /** {@link #JWK_PRIVATE_NAME} inside JSON embedded in a JSON string; it starts at the backslash. */
     private static final Pattern EMBEDDED_JWK_PRIVATE_NAME = Pattern.compile(
-            BACKSLASH + "\"" + privateNames(true) + BACKSLASH + "\"" + EMBEDDED_SPACE + ":");
+            BACKSLASH + "\"" + privateNames(true) + BACKSLASH + "\"" + EMBEDDED_KEY_SPACE + ":");
 
     /** Header names whose values are always masked, lower case (see {@link #isSensitiveHeader(String)}). */
     static final Set<String> SENSITIVE_HEADERS = Set.of(
