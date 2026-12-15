@@ -48,7 +48,8 @@ import java.util.function.LongSupplier;
  *   <li>A fetch publishes only while it is still the issuer's current fetch and before its deadline, decided in one
  *       step under the issuer's lock; a fetch that lost writes nothing. Parsing runs on a small bounded executor,
  *       never on a caller's thread.</li>
- *   <li>A body is read up to {@link #MAX_BODY_BYTES}; a set's key count and key sizes are limited.</li>
+ *   <li>A 200 body is read up to {@link #MAX_BODY_BYTES}, and any other status fails the fetch with that status
+ *       without reading its body; a set's key count and key sizes are limited.</li>
  *   <li>Refreshes for unknown kids are spaced by an interval, failed fetches back off, and a cached set is used for
  *       at most its maximum age.</li>
  * </ul>
@@ -449,8 +450,9 @@ final class RegisteredJwks {
     }
 
     /**
-     * Sends with the JDK client. A 200 body is read only up to {@code maxBodyBytes}; any other status's body is
-     * discarded unread. Cancelling the returned future cancels the exchange itself, so a response still streaming its
+     * Sends with the JDK client. A 200 body is read only up to {@code maxBodyBytes}. Any other status completes as soon
+     * as its headers arrive: its body is not read at all, so neither its size nor a body that never finishes can hold
+     * the fetch. Cancelling the returned future cancels the exchange itself, so a response still streaming its
      * body is abandoned too.
      */
     private static Transport httpTransport(Duration connectTimeout) {
@@ -460,7 +462,7 @@ final class RegisteredJwks {
                     HttpRequest.newBuilder(url).timeout(timeout).GET().build(),
                     info -> info.statusCode() == 200
                             ? new CappedBody(maxBodyBytes, info.headers().firstValueAsLong("Content-Length").orElse(-1))
-                            : HttpResponse.BodySubscribers.replacing(null));
+                            : new UnreadBody());
             CompletableFuture<Fetched> fetched = exchange.thenApply(r -> new Fetched(r.statusCode(), r.body()));
             fetched.whenComplete((response, failure) -> {
                 if (failure instanceof CancellationException) {
@@ -469,6 +471,36 @@ final class RegisteredJwks {
             });
             return fetched;
         };
+    }
+
+    /** Reads no body: the subscription is cancelled at once and the body is null from the start. */
+    static final class UnreadBody implements HttpResponse.BodySubscriber<String> {
+        private static final CompletableFuture<String> NONE = CompletableFuture.completedFuture(null);
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            subscription.cancel();
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items) {
+            // Nothing is requested, so nothing arrives.
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            // The body is already complete; a failure after the cancel changes nothing.
+        }
+
+        @Override
+        public void onComplete() {
+            // The body is already complete.
+        }
+
+        @Override
+        public CompletionStage<String> getBody() {
+            return NONE;
+        }
     }
 
     /**
