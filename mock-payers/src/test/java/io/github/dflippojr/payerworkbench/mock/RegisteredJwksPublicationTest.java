@@ -41,8 +41,12 @@ class RegisteredJwksPublicationTest {
             controls.publish("kid-old", oldKey).publish("kid-new", newKey);
 
             // Fetch A starts and loses to its deadline before any response arrives.
-            CompletableFuture<Throwable> a = attempt(verifier, "kid-old", oldKey);
+            Caller callerA = start(verifier, "kid-old", oldKey);
+            CompletableFuture<Throwable> a = callerA.outcome();
             CompletableFuture<RegisteredJwks.Fetched> exchangeA = controls.nextRequest();
+            // Only the deadline timer may abandon A: had the caller read the clock after it moved, its own wait would
+            // time out at once and cancel the exchange a second time.
+            awaitParkedInAwait(callerA.thread());
             controls.advance(DEADLINE.plusSeconds(1));
             controls.nextTimer().run();
             assertTrue(a.get(5, TimeUnit.SECONDS) instanceof MockPayer.HttpError, "fetch A should have timed out");
@@ -149,6 +153,14 @@ class RegisteredJwksPublicationTest {
 
     /** Verifies on another thread; completes with the rejection, or null when the JWT verified. */
     static CompletableFuture<Throwable> attempt(RegisteredJwks verifier, String keyId, KeyPair key) {
+        return start(verifier, keyId, key).outcome();
+    }
+
+    /** A verification running on its own thread. */
+    record Caller(Thread thread, CompletableFuture<Throwable> outcome) {}
+
+    /** Like {@link #attempt}, and also hands back the caller's thread. */
+    static Caller start(RegisteredJwks verifier, String keyId, KeyPair key) {
         CompletableFuture<Throwable> outcome = new CompletableFuture<>();
         Thread thread = new Thread(() -> {
             try {
@@ -160,6 +172,36 @@ class RegisteredJwksPublicationTest {
         }, "jwks-caller");
         thread.setDaemon(true);
         thread.start();
-        return outcome;
+        return new Caller(thread, outcome);
+    }
+
+    /**
+     * Returns once the caller is parked in {@code RegisteredJwks.await}: it has then already read the clock and waits
+     * for the fetch's result for the time that was left, so moving the clock no longer changes what it does.
+     */
+    static void awaitParkedInAwait(Thread caller) throws InterruptedException {
+        long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!parkedInAwait(caller)) {
+            assertTrue(caller.isAlive(), "the caller ended before it waited for the fetch");
+            assertTrue(System.nanoTime() - until < 0, "the caller never waited for the fetch");
+            TimeUnit.MILLISECONDS.sleep(1);
+        }
+    }
+
+    /**
+     * True when the caller is parked inside the {@code CompletableFuture} wait that {@code RegisteredJwks.await} called.
+     * The clock is read to compute that wait's timeout, so a {@code CompletableFuture} frame above {@code await} means
+     * the read is done.
+     */
+    private static boolean parkedInAwait(Thread caller) {
+        StackTraceElement[] frames = caller.getStackTrace();
+        boolean inFuture = false;
+        for (StackTraceElement frame : frames) {
+            if (frame.getClassName().equals(RegisteredJwks.class.getName()) && frame.getMethodName().equals("await")) {
+                return inFuture && caller.getState() == Thread.State.TIMED_WAITING;
+            }
+            inFuture |= frame.getClassName().equals(CompletableFuture.class.getName());
+        }
+        return false;
     }
 }
