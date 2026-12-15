@@ -58,6 +58,38 @@ class ClientJwtValidatorTest {
     }
 
     /**
+     * Issuer {@code a} with jti {@code b|c} and issuer {@code a|b} with jti {@code c} would read the same if the two
+     * were joined with {@code |}. They are different pairs, so each has its own entry, and only the exact same pair
+     * again is a replay.
+     */
+    @Test
+    void pairsThatWouldJoinToTheSameStringHaveTheirOwnReplayEntries() throws Exception {
+        KeyPair keyA = TestKeys.rsa();
+        KeyPair keyAB = TestKeys.rsa();
+        TestClocks.MutableClock clock = new TestClocks.MutableClock();
+        try (TestKeys.JwksServer jwksA = new TestKeys.JwksServer().publish("kid", keyA);
+             TestKeys.JwksServer jwksAB = new TestKeys.JwksServer().publish("kid", keyAB)) {
+            ClientJwtValidator validator = new ClientJwtValidator(Map.of("a", jwksA.url(), "a|b", jwksAB.url()),
+                    message -> new MockPayer.HttpError(401, "rejected", message), clock, POLICY);
+            String first = sign(keyA, "a", "b|c", clock.instant());
+            String second = sign(keyAB, "a|b", "c", clock.instant());
+
+            assertEquals("a", validator.validate(first, AUDIENCE, false, false, (iss, set) -> { }));
+            assertEquals("a|b", validator.validate(second, AUDIENCE, false, false, (iss, set) -> { }),
+                    "issuer a|b with jti c is a different pair from issuer a with jti b|c");
+            assertEquals(2, validator.replayCacheSize());
+
+            MockPayer.HttpError firstAgain = assertThrows(MockPayer.HttpError.class,
+                    () -> validator.validate(first, AUDIENCE, false, false, (iss, set) -> { }));
+            assertEquals("replay b|c", firstAgain.getMessage());
+            MockPayer.HttpError secondAgain = assertThrows(MockPayer.HttpError.class,
+                    () -> validator.validate(second, AUDIENCE, false, false, (iss, set) -> { }));
+            assertEquals("replay c", secondAgain.getMessage());
+            assertEquals(2, validator.replayCacheSize());
+        }
+    }
+
+    /**
      * Before the extraction Tailspin read its clock once per assertion. A replay that passes the exp check a moment
      * before exp must not then be swept from the cache by a later read at exp and accepted as new.
      */
