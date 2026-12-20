@@ -1,0 +1,282 @@
+package io.github.dflippojr.payerworkbench.core;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.UnaryOperator;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * Credential shapes the text rules read as the plain shape they spell: a scheme credential after any separator class
+ * character, a form secret whose key is percent-encoded, a secret key in prose written YAML-style or single-quoted, and
+ * key armor in any letter case. Each test pins the exact output in three carriers (plain text, a JSON string value, and
+ * JSON held in a JSON string) and writes the pairs to a committed scanner grid, where replay/test/leaks.test.mjs checks
+ * that the check flags every input and accepts every output. All inputs are synthetic.
+ */
+class RedactorCredentialShapeTest {
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    /** The line breaks {@code \R} reads: no separator after {@code Token} or {@code DPoP}, which are ordinary words. */
+    private static final String LINE_BREAKS = "\n\u000B\f\r\u0085\u2028\u2029";
+
+    /** The secret field names in the spellings a payer sends, every one a name {@link Redactor#isSecretField} accepts. */
+    private static final List<String> NAMES = List.of("client_secret", "access_token", "refresh_token", "id_token",
+            "password", "api_key", "private_key", "secret", "client_assertion", "assertion", "clientSecret", "api-key");
+
+    /** The characters of the shared separator class, generated from their Unicode categories. */
+    private static List<Integer> separatorClass() {
+        List<Integer> separators = new ArrayList<>();
+        for (int c = 0; c <= Character.MAX_CODE_POINT; c++) {
+            int type = Character.getType(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85 || type == Character.FORMAT
+                    || type == Character.CONTROL) {
+                separators.add(c);
+            }
+        }
+        assertEquals(254, separators.size());
+        return separators;
+    }
+
+    /** {@code text} in each carrier: as it is, as a JSON string value, and as that JSON held in a JSON string. */
+    private static List<String> carriers(String text) {
+        String json = JSON.writeValueAsString(Map.of("note", text));
+        return List.of(text, json, JSON.writeValueAsString(Map.of("body", json)));
+    }
+
+    /**
+     * Runs every input through the Redactor in every carrier, asserting each output equals the expected plain output in
+     * the same carrier ({@link Canonical#of}), and returns the pairs for the grid.
+     */
+    private static List<String[]> judged(List<String[]> plainCases, List<String> wrong) {
+        List<String[]> pairs = new ArrayList<>();
+        for (String[] plainCase : plainCases) {
+            List<String> inputs = carriers(plainCase[0]);
+            List<String> expected = carriers(plainCase[1]);
+            for (int i = 0; i < inputs.size(); i++) {
+                String out = Redactor.redact(inputs.get(i));
+                pairs.add(new String[] {inputs.get(i), out});
+                if (!Canonical.of(expected.get(i)).equals(out)) {
+                    wrong.add(JSON.writeValueAsString(List.of(inputs.get(i), out)));
+                }
+            }
+        }
+        return pairs;
+    }
+
+    private static void assertNoneWrong(List<String> wrong, int rows) {
+        assertEquals(List.of(), wrong, () -> wrong.size() + " of " + rows + " outputs are not the expected one, first: "
+                + wrong.subList(0, Math.min(5, wrong.size())));
+    }
+
+    @Test
+    void masksASchemeCredentialAfterAnySeparatorClassCharacterAndWritesTheGrid() throws Exception {
+        // A credential after its scheme is one whichever separator class character stands between them: a no-break
+        // space, any other Unicode space, a format or a control character reads as a space does. After Token and DPoP,
+        // which are ordinary words too, a line break still separates nothing. The output is the one the same text
+        // gives with a plain space.
+        List<String[]> cases = new ArrayList<>();
+        for (int separator : separatorClass()) {
+            String sep = new String(Character.toChars(separator));
+            for (String[] scheme : new String[][] {{"Bearer", "synth-t0ken.Sep42"}, {"Basic", "c3ludGg6czNwNHI0dDBy"},
+                    {"Token", "synth-t0ken.Sep43"}, {"DPoP", "synth-t0ken.Sep44"}}) {
+                boolean word = scheme[0].equals("Token") || scheme[0].equals("DPoP");
+                if (word && LINE_BREAKS.indexOf(separator) >= 0) {
+                    continue;
+                }
+                cases.add(new String[] {"sent " + scheme[0] + sep + scheme[1] + " to the payer",
+                        "sent " + scheme[0] + " " + Redactor.MASK + " to the payer"});
+            }
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((254 * 2 + 247 * 2) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("scheme-separator-class-grid", pairs);
+    }
+
+    /** {@code name} with the characters {@code which} selects spelled as percent escapes, hex digits in {@code hexCase}. */
+    private static String encoded(String name, java.util.function.IntPredicate which, UnaryOperator<String> hexCase) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            out.append(which.test(i) ? hexCase.apply(String.format("%%%02x", (int) c)) : String.valueOf(c));
+        }
+        return out.toString();
+    }
+
+    @Test
+    void masksAFormSecretWhoseKeyIsPercentEncodedAndWritesTheGrid() throws Exception {
+        // A form or query key is the name its percent escapes spell: one letter, a separator, every character, either
+        // hex case, a capital spelled as one, and KELVIN SIGN as its UTF-8 escapes. The key stays as spelled and its
+        // value is the mask, as for a key spelled plainly.
+        String value = "f0rmS3cret-synth.42";
+        List<String> keys = new ArrayList<>();
+        for (String name : NAMES) {
+            int separator = Math.max(name.indexOf('_'), name.indexOf('-'));
+            for (UnaryOperator<String> hexCase : List.<UnaryOperator<String>>of(s -> s.toLowerCase(Locale.ROOT),
+                    s -> s.toUpperCase(Locale.ROOT))) {
+                keys.add(encoded(name, i -> i == 0, hexCase));
+                keys.add(encoded(name, i -> i == name.length() - 1, hexCase));
+                keys.add(encoded(name, i -> true, hexCase));
+                if (separator >= 0) {
+                    keys.add(encoded(name, i -> i == separator, hexCase));
+                }
+                keys.add(encoded(name.toUpperCase(Locale.ROOT), i -> i == 1, hexCase));
+            }
+            if (name.indexOf('k') >= 0) {
+                keys.add(name.replace("k", "%E2%84%AA"));
+                keys.add(name.replace("k", "%e2%84%aa"));
+            }
+        }
+        List<String[]> cases = new ArrayList<>();
+        for (String key : keys) {
+            cases.add(new String[] {key + "=" + value, key + "=" + Redactor.MASK});
+            cases.add(new String[] {"grant_type=client_credentials&" + key + "=" + value + "&scope=read",
+                    "grant_type=client_credentials&" + key + "=" + Redactor.MASK + "&scope=read"});
+            cases.add(new String[] {"GET https://payer.example/token?" + key + "=" + value + " 200",
+                    "GET https://payer.example/token?" + key + "=" + Redactor.MASK + " 200"});
+        }
+        // What the escapes spell decides: a letter before the key makes a name that is no secret one, and so does a
+        // letter after it; an escaped separator before the key is a separator.
+        for (String kept : List.of("x%63lient_secret=" + value, "client%5Fsecretx=" + value, "a=1%26%63lient_secret=" + value)) {
+            cases.add(new String[] {kept, kept});
+        }
+        cases.add(new String[] {"%5Fclient_secret=" + value, "%5Fclient_secret=" + Redactor.MASK});
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals(1128, pairs.size());
+        RedactorTest.assertScannerGrid("encoded-form-key-grid", pairs);
+    }
+
+    @Test
+    void masksASecretKeyInProseWrittenYamlStyleOrSingleQuotedAndWritesTheGrid() throws Exception {
+        // A secret name used as a key in prose, bare (YAML-style) or between single quotes, whatever quotes its value:
+        // the rest of the line after its colon is the value, masked whole. Between the name and its colon any separator
+        // class character reads as a space does.
+        String value = "pr0s3Key-synth.42";
+        List<String[]> cases = new ArrayList<>();
+        for (String name : NAMES) {
+            for (String quote : List.of("", "'")) {
+                String key = quote + name + quote;
+                for (String spelled : List.of(value, "'" + value + "'", "\"" + value + "\"", value + " and more")) {
+                    cases.add(new String[] {key + ": " + spelled, key + ": " + Redactor.MASK});
+                    cases.add(new String[] {"config " + key + ":\t" + spelled + "\nnext: line",
+                            "config " + key + ":\t" + Redactor.MASK + "\nnext: line"});
+                    cases.add(new String[] {"settings {" + key + ": " + spelled, "settings {" + key + ": " + Redactor.MASK});
+                }
+            }
+        }
+        for (int separator : separatorClass()) {
+            String sep = new String(Character.toChars(separator));
+            for (String quote : List.of("", "'")) {
+                String key = quote + "client_secret" + quote + sep;
+                cases.add(new String[] {"config " + key + ": " + value, "config " + key + ": " + Redactor.MASK});
+            }
+        }
+        // Prose after the colon is no credential: all-letter words, as after a scheme.
+        for (String kept : List.of("client_secret: see the docs", "Rotate the client secret: once a year.",
+                "password: (none)", "password:", "'api_key': " + Redactor.MASK)) {
+            cases.add(new String[] {kept, kept.equals("password: (none)") ? "password: " + Redactor.MASK : kept});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((NAMES.size() * 2 * 4 * 3 + 254 * 2 + 5) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("prose-key-grid", pairs);
+    }
+
+    /** {@code text} with every armor line's letters in capitals, as the armor rules read it. */
+    private static String armorInCapitals(String text) {
+        return java.util.regex.Pattern.compile("(?i)-----(?:begin|end) [a-z0-9 ]*-----").matcher(text)
+                .replaceAll(m -> m.group().toUpperCase(Locale.ROOT));
+    }
+
+    @Test
+    void masksKeyArmorInAnyLetterCaseAndWritesTheGrid() throws Exception {
+        // Armor is read in any letter case: a private key block whose header or footer is lower case, title case or
+        // mixed is masked as the same block in capitals is, whole or cut short, and any other armor header is masked
+        // too. The output is the one the text in capitals gives.
+        String material = "k3yM4t3r14l-synth-0001";
+        List<String[]> plainCases = new ArrayList<>();
+        for (String label : List.of("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY",
+                "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK", "CERTIFICATE")) {
+            String header = "-----BEGIN " + label + "-----";
+            String footer = "-----END " + label + "-----";
+            for (UnaryOperator<String> headerCase : List.<UnaryOperator<String>>of(s -> s.toLowerCase(Locale.ROOT),
+                    RedactorCredentialShapeTest::titleCase, RedactorCredentialShapeTest::alternatingCase,
+                    s -> s.replace("BEGIN", "begin").replace("END", "end"), s -> s.replace(label, label.toLowerCase(Locale.ROOT)))) {
+                // The footer in the header's case, in capitals, in lower case, or none (a block cut short).
+                for (String footerSpelled : List.of(headerCase.apply(footer), footer,
+                        footer.toLowerCase(Locale.ROOT), "")) {
+                    if (footerSpelled.isEmpty() && label.equals("CERTIFICATE")) {
+                        continue;
+                    }
+                    String text = "pasted:\n" + headerCase.apply(header) + "\n" + material + "\n"
+                            + (footerSpelled.isEmpty() ? "" : footerSpelled + "\ndone");
+                    plainCases.add(new String[] {text, Redactor.redact(armorInCapitals(text))});
+                }
+            }
+        }
+        assertEquals(6 * 5 * 4 + 5 * 3, plainCases.size());
+        List<String> wrong = new ArrayList<>();
+        List<String> kept = new ArrayList<>();
+        List<String[]> pairs = new ArrayList<>();
+        for (String[] plainCase : plainCases) {
+            for (String in : carriers(plainCase[0])) {
+                String out = Redactor.redact(in);
+                pairs.add(new String[] {in, out});
+                if (!out.equals(Redactor.redact(armorInCapitals(in)))) {
+                    wrong.add(JSON.writeValueAsString(List.of(in, out)));
+                }
+                if (out.contains(material) || out.toLowerCase(Locale.ROOT).contains("-----begin")) {
+                    kept.add(in);
+                }
+            }
+        }
+        assertEquals(List.of(), kept, () -> kept.size() + " of " + pairs.size() + " outputs keep key material or a header,"
+                + " first: " + kept.subList(0, Math.min(5, kept.size())));
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((6 * 5 * 4 + 5 * 3) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("armor-case-grid", pairs);
+    }
+
+    @Test
+    void masksAPrivateKeyBlockInAnyLetterCaseWhoseMaterialIsInALaterString() {
+        // A header in one JSON string opens a block whose material may be in the strings after it: in any letter case,
+        // as in capitals, the whole text is masked.
+        for (String header : List.of("-----begin private key-----", "-----Begin Private Key-----", "-----BEGIN private key-----")) {
+            String text = "{\"a\":\"" + header + "\",\"b\":\"k3yM4t3r14l-synth-0002\",\"c\":\"-----end private key-----\"}";
+            assertEquals(Redactor.MASK, Redactor.redact(text), text);
+        }
+    }
+
+    private static String titleCase(String s) {
+        StringBuilder out = new StringBuilder(s.length());
+        boolean start = true;
+        for (char c : s.toCharArray()) {
+            out.append(start ? Character.toUpperCase(c) : Character.toLowerCase(c));
+            start = !Character.isLetter(c);
+        }
+        return out.toString();
+    }
+
+    private static String alternatingCase(String s) {
+        StringBuilder out = new StringBuilder(s.length());
+        boolean upper = false;
+        for (char c : s.toCharArray()) {
+            if (Character.isLetter(c)) {
+                out.append(upper ? Character.toUpperCase(c) : Character.toLowerCase(c));
+                upper = !upper;
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+}
