@@ -5,9 +5,10 @@
 //   1. A secret-named member's value is exactly a form the Redactor writes: the mask, null, for an
 //      Authorization-style name a listed scheme and the mask, or a list of such strings.
 //   2. In an object with a kty member (a JWK), a private member's value is the mask or null.
-//   3. No decoded string holds a scheme credential, key armor, a JWT signature (or a JWT whose header or payload
-//      holds a secret), a form secret, a credential header line, or a quoted secret name whose value is not such a
-//      form.
+//   3. No decoded string holds a scheme credential, key armor in any letter case, a JWT signature (or a JWT whose
+//      header or payload holds a secret), a form secret (its key also spelled with percent escapes), a credential
+//      header line, a secret name used as a key in prose (YAML-style or single-quoted) whose value is not blank, the
+//      mask or prose, or a quoted secret name whose value is not such a form.
 //   4. No string holds secret vocabulary next to a spelling the Redactor does not write: a JSON-looking start that
 //      does not parse, JSON whose member names repeat, or a quote or backslash that only a decoding of the string's
 //      escapes shows.
