@@ -433,20 +433,27 @@ public final class Redactor {
      * A secret field name used as a key in prose, YAML-style ({@code client_secret: value}) or between single quotes
      * ({@code 'client_secret': 'value'}), with no JSON quoting: an optional single quote (group 1), the name as
      * {@link #FORM_SECRET_KEYS} reads one (group 2), the same quote, any of {@link #SEPARATOR_CHARACTERS} and the colon,
-     * the spaces and tabs after it (group 3), and the value (group 4): the rest of the line, however it is quoted, to a
-     * line break or a backslash that starts a JSON {@code \n} or {@code \r} escape, as {@link #HEADER_LINE} reads a
-     * value. The key starts where a word does, and not inside a longer name. A name between double quotes is a JSON
-     * member's ({@link #JSON_FIELD}).
+     * the separator class characters after it but a carriage return or line feed (group 3), and the value (group 4):
+     * the rest of the line, however it is quoted, to a line break or a backslash that starts a JSON {@code \n} or
+     * {@code \r} escape, as {@link #HEADER_LINE} reads a value. The key starts where a word does, and not inside a
+     * longer name. A name between double quotes is a JSON member's ({@link #JSON_FIELD}).
      */
     private static final Pattern PROSE_KEY = Pattern.compile("(?i)(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\\\[nrtbf]))('?+)("
-            + FORM_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([ \\t]*+)((?:[^\\r\\n\\\\]++|" + BACKSLASH.repeat(2) + "|"
-            + BACKSLASH + "(?![nr]))*+)");
+            + FORM_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)"
+            + "((?:[^\\r\\n\\\\]++|" + BACKSLASH.repeat(2) + "|" + BACKSLASH + "(?![nr]))*+)");
 
     /** A run of spaces and tabs, where the words of a value in prose split. */
     private static final Pattern SPACES = Pattern.compile("[ \\t]++");
 
     /** What stands between the strings of JSON: brackets, commas, colons and whitespace. */
     private static final Pattern JSON_PUNCTUATION = Pattern.compile("[\\]}\\[{,:\\s]*+");
+
+    /**
+     * The mask, alone or between a pair of quotes, then the end or a terminator (any of {@link #SEPARATOR_CHARACTERS},
+     * a quote, a comma, a semicolon, a closing bracket or a backslash): a prose key's value that is already masked.
+     */
+    private static final Pattern QUOTED_MASK = Pattern.compile("([\"']?+)" + Pattern.quote(MASK)
+            + "\\1(?:\\z|[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\])");
 
     /** The spaces and tabs that end a value in prose. */
     private static final Pattern TRAILING_SPACES = Pattern.compile("[ \\t]++\\z");
@@ -822,7 +829,8 @@ public final class Redactor {
 
     /**
      * A {@link #PROSE_KEY} match with its value masked: the key, its colon and the spaces after it are kept, and the
-     * rest of the line is the mask. A value that is blank, already the mask, or prose is kept: every word in it one
+     * rest of the line is the mask. A value that is blank, already the mask ({@link #QUOTED_MASK}), or prose is kept:
+     * every word in it one
      * {@link #PROSE_WORD} reads, as after a scheme ({@code client_secret: see the docs}). In a {@code decoding} of a
      * text's escapes, where the quotes of several levels meet, the value is judged to the first quote or backslash, the
      * end of the string that held it, or if it opens with a quote, to the next quote; a quoted run of JSON's own
@@ -843,7 +851,7 @@ public final class Redactor {
             }
         }
         String words = TRAILING_SPACES.matcher(value).replaceFirst("");
-        if (words.isEmpty() || words.equals(MASK)
+        if (words.isEmpty() || QUOTED_MASK.matcher(words).lookingAt()
                 || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches())) {
             return Matcher.quoteReplacement(m.group());
         }
