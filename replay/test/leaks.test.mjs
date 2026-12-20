@@ -1193,7 +1193,7 @@ const SEPARATOR_CLASS_GRIDS = {
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
   assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
-    'member-boundary-name-grid', ...NOT_CURRENT_OUTPUTS].sort());
+    'member-boundary-name-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1529,3 +1529,104 @@ test('flags every input and accepts every Redactor output for a JWK member name 
   assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of 762 inputs not flagged at every entry point`);
   assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of 762 outputs flagged`);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Credential shapes read as the plain shape they spell: a scheme credential after any separator class character, a form
+// key spelled with percent escapes, a secret key in prose written YAML-style or single-quoted, and key armor in any
+// letter case. RedactorCredentialShapeTest writes the grids.
+
+/** Whether every entry point flags `text`, and the verdict of each. */
+const shapeEntryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+  invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+  findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+
+/** The characters of the separator class, generated from their Unicode categories. */
+function separatorClassCharacters() {
+  const separators = [];
+  for (let c = 0; c <= 0x10FFFF; c++) {
+    if (c >= 0xD800 && c <= 0xDFFF) continue;
+    if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(String.fromCodePoint(c));
+  }
+  return separators;
+}
+
+test('flags a scheme credential after any separator class character, and accepts the scheme in front of the mask', () => {
+  const separators = separatorClassCharacters();
+  assert.equal(separators.length, 254, 'separator class characters');
+  const missed = [];
+  for (const sep of separators) {
+    for (const scheme of ['Bearer', 'Basic', 'Token', 'DPoP']) {
+      // After Token and DPoP, which are ordinary words too, a line break separates nothing.
+      if ((scheme === 'Token' || scheme === 'DPoP') && /[\n\x0B\f\r\u0085\u2028\u2029]/.test(sep)) continue;
+      const text = `sent ${scheme}${sep}synth-t0ken.Sep42 to the payer`;
+      if (!shapeEntryPoints(text).every(Boolean)) missed.push(JSON.stringify(text));
+    }
+  }
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} not flagged at every entry point`);
+  for (const scheme of ['Bearer', 'Basic', 'Token', 'DPoP']) {
+    assert.deepEqual(shapeEntryPoints(`sent ${scheme} ${MASK} to the payer`), [false, false, false, false, false]);
+  }
+});
+
+test('flags a form secret whose key is spelled with percent escapes, and accepts it masked', () => {
+  for (const key of ['%63lient_secret', 'client%5Fsecret', 'client%5fsecret', 'client_secre%74', '%70%61%73%73%77%6F%72%64',
+    'API%5FKEY', 'api%2Dkey', 'private_%E2%84%AAey', '%5Fclient_secret']) {
+    for (const text of [`${key}=f0rmS3cret-synth.42`, `grant_type=client_credentials&${key}=f0rmS3cret-synth.42&scope=read`,
+      `GET https://payer.example/token?${key}=f0rmS3cret-synth.42 200`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+      assert.deepEqual(shapeEntryPoints(text.replace('f0rmS3cret-synth.42', MASK)), [false, false, false, false, false], text);
+    }
+  }
+  // What the escapes spell decides: a name that is no secret one is no secret.
+  for (const text of ['x%63lient_secret=f0rmS3cret-synth.42', 'client%5Fsecretx=f0rmS3cret-synth.42',
+    'a=1%26%63lient_secret=f0rmS3cret-synth.42', 'q=caf%C3%A9&page=2']) {
+    assertAccepted(text);
+  }
+});
+
+test('flags a secret key in prose written YAML-style or single-quoted, and accepts it masked or as prose', () => {
+  for (const name of ['client_secret', 'password', 'api_key', 'clientSecret', 'private-key', 'assertion']) {
+    for (const key of [name, `'${name}'`]) {
+      for (const value of ['pr0s3Key-synth.42', "'pr0s3Key-synth.42'", '"pr0s3Key-synth.42"', 'pr0s3Key-synth.42 and more']) {
+        for (const text of [`${key}: ${value}`, `config ${key}:\t${value}\nnext: line`, `${key}\u00A0: ${value}`]) {
+          assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+        }
+      }
+      assert.deepEqual(shapeEntryPoints(`config ${key}: ${MASK}\nnext: line`), [false, false, false, false, false], key);
+    }
+  }
+  // Prose after the colon is no credential: all-letter words, as after a scheme; and a blank value is none.
+  for (const text of ['client_secret: see the docs', 'Rotate the client secret: once a year.', 'password:',
+    '[INFO] client_secret: see the docs']) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags key armor in any letter case, whole or cut short', () => {
+  for (const header of ['-----begin private key-----', '-----Begin Rsa Private Key-----', '-----BEGIN private key-----',
+    '-----begin PGP PRIVATE KEY BLOCK-----', '-----bEgIn cErTiFiCaTe-----']) {
+    for (const text of [`pasted:\n${header}\nk3yM4t3r14l-synth-0001\n-----end private key-----`, `pasted:\n${header}\nk3yM4t3r14l`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+    }
+  }
+});
+
+/** The credential shape grids, with their row counts. */
+const CREDENTIAL_SHAPE_GRIDS = {
+  'scheme-separator-class-grid': 3006,
+  'encoded-form-key-grid': 1128,
+  'prose-key-grid': 2403,
+  'armor-case-grid': 405,
+};
+
+for (const [name, rows] of Object.entries(CREDENTIAL_SHAPE_GRIDS)) {
+  test(`flags every input the Redactor masks and accepts every Redactor output at every entry point: ${name} (${rows} rows)`, () => {
+    const pairs = grid(name);
+    assert.equal(pairs.length, rows, 'rows');
+    const missed = pairs.filter(([input, out]) => out !== canonical(input) && !shapeEntryPoints(input).every(Boolean))
+      .map(([input]) => input);
+    const outputsFlagged = pairs.filter(([, out]) => shapeEntryPoints(out).some(Boolean)).map(([, out]) => out);
+    assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${rows} masked inputs not flagged at every entry point`);
+    assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of ${rows} outputs flagged`);
+  });
+}
