@@ -903,8 +903,8 @@ test('decision 9: an object-literal key is read at every decoding, and through a
   }
   assert.ok(spacedJudged >= 5 * 19 * 4, `${spacedJudged} spaced forms judged`);
   assert.deepEqual(spaced.slice(0, 12), [], `${spaced.length} of ${2 * spacedJudged} spaced forms wrong`);
-  // Scope as decided: the key first after the brace, its value in double quotes.
-  assert.deepEqual(entryPoints('{note: 1, password: "FAKE-literal-0003"}'), [false, false, false]);
+  // A secret name used as a key anywhere in prose is read too, as the Redactor reads it (it masks this text whole).
+  assert.deepEqual(entryPoints('{note: 1, password: "FAKE-literal-0003"}'), [true, true, true]);
 });
 
 test('decision 11: a loosely read key keeps a word in front of its mask only under an Authorization-style name', () => {
