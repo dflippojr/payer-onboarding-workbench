@@ -168,7 +168,9 @@ class RedactorCredentialShapeTest {
                     cases.add(new String[] {key + ": " + spelled, key + ": " + Redactor.MASK});
                     cases.add(new String[] {"config " + key + ":\t" + spelled + "\nnext: line",
                             "config " + key + ":\t" + Redactor.MASK + "\nnext: line"});
-                    cases.add(new String[] {"settings {" + key + ": " + spelled, "settings {" + key + ": " + Redactor.MASK});
+                    // After a brace, a single quote is a JSON-looking start that does not read, masked to the end.
+                    cases.add(new String[] {"settings {" + key + ": " + spelled,
+                            quote.isEmpty() ? "settings {" + key + ": " + Redactor.MASK : "settings " + Redactor.MASK});
                 }
             }
         }

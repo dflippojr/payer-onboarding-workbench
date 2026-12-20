@@ -4649,8 +4649,8 @@ class RedactorTest {
         String source = redactorSource();
         String named = "        // A HashMap, HashSet, Hashtable or Objects.hash here would hash the labels.\n"
                 + "        String hashing = \"new java.util.HashMap<>().put(label.hashCode(), label)\";\n";
-        String variant = replaceOnce(source, "    static boolean opensAnUnterminatedKey(String text) {\n",
-                "    static boolean opensAnUnterminatedKey(String text) {\n" + named);
+        String variant = replaceOnce(source, "    static boolean opensAnUnterminatedKey(String spelled) {\n",
+                "    static boolean opensAnUnterminatedKey(String spelled) {\n" + named);
         variant = replaceOnce(variant, "    static List<int[]> keyBlocks(String text) {\n",
                 "    static List<int[]> keyBlocks(String text) {\n" + named);
         List<String> found = labelIndexViolations(variant);
@@ -4927,7 +4927,8 @@ class RedactorTest {
             for (int n = random.nextInt(16); n > 0; n--) {
                 text.append(pieces.get(random.nextInt(pieces.size())));
             }
-            boolean expected = opensAnUnterminatedKeyByHash(text.toString());
+            // Armor is read in any letter case: the oracle reads the text in capitals.
+            boolean expected = opensAnUnterminatedKeyByHash(text.toString().toUpperCase(Locale.ROOT));
             assertEquals(expected, Redactor.opensAnUnterminatedKey(text.toString()), text::toString);
             boolean hasHeader = text.indexOf("PRIVATE KEY") >= 0 && text.indexOf("-----BEGIN ") >= 0;
             open += expected ? 1 : 0;

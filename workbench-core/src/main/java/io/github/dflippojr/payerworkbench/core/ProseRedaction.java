@@ -213,7 +213,7 @@ final class ProseRedaction {
             // As spelled, a name whose value already is the mask is the Redactor's own output read again; in a decoding,
             // where quotes of several levels meet, every name used as a key counts.
             boolean decoded = level > 0;
-            if (pass.contains("-----BEGIN") || keyName(SECRET_NAME, pass, decoded)
+            if (Redactor.holdsArmorHeader(pass) || keyName(SECRET_NAME, pass, decoded)
                     || (pass.contains("kty") && keyName(PRIVATE_NAME, pass, decoded))
                     || (decoded ? Redactor.meetsInDecoding(above, pass, true) : meetsSecret(pass, true))) {
                 return true;
