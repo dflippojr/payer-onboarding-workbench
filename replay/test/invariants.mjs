@@ -713,11 +713,22 @@ function judgeEncodedFormKeys(text, scan) {
 const ARMOR_WORD = /-----[Bb][Ee][Gg][Ii\u0130\u0131][Nn]/;
 
 /**
+ * Each letter of a secret field name in every spelling Unicode case folding reads as it, spelled out: an ASCII letter in
+ * either case, s also as U+017F LATIN SMALL LETTER LONG S and k as KELVIN SIGN, the only other characters that fold to
+ * one. The Redactor spells the same fold for prose keys.
+ */
+const foldedLetter = letter => (letter === 's' ? '[Ss\u017F]' : letter === 'k' ? '[Kk\u212A]' : `[${letter.toUpperCase()}${letter}]`);
+
+/** FIELD_KEY with its letters folded (foldedLetter), for a pattern read without the i flag. */
+const FOLDED_FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map(foldedLetter).join('[_-]*')).join('|')})[_-]*`;
+
+/**
  * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
  * quote, any separator class character and the colon, then separator class characters but a carriage return or line
- * feed. Its value follows (PROSE_VALUE).
+ * feed. Its value follows (PROSE_VALUE). Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
+ * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter.
  */
-const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbf]))('?)(${FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'giu');
+const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbf]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
 
 /** The value of a secret key in prose: the rest of the line, to a line break or a backslash that starts an escaped one. */
 const PROSE_VALUE = new RegExp(String.raw`(?:[^\r\n\\]|\\\\|\\(?![nr]))*`, 'yu');
@@ -753,28 +764,20 @@ const QUOTED_MASK = new RegExp(String.raw`(["']?)\[REDACTED\]\1(?=$|${SEPARATOR_
 /** The terminators that may follow a masked value (QUOTED_MASK), and separators, in a run. */
 const MASK_TERMINATORS = new RegExp(String.raw`(?:${SEPARATOR_UNITS.all}|["',;)\]}\\])*`, 'y');
 
-/** Whether JSON punctuation that follows a string's closing quote (, : } ]) stands at `at`, after JSON's whitespace. */
-function closesJsonString(text, at) {
-  let next = at;
-  while (next < text.length && ' \t\n\r'.includes(text[next])) next++;
-  return next < text.length && ',:}]'.includes(text[next]);
-}
-
 /**
  * Where what follows a masked prose value ends, read from `from` up to `limit`, the next secret key: at a line break or
- * a backslash that starts an escaped one, as PROSE_VALUE ends; at a quote, escaped or not, that closes a JSON string;
- * and in a decoding at the first quote or backslash.
+ * a backslash that starts an escaped one, as PROSE_VALUE ends, so never shorter than a value not masked; and in a
+ * decoding at the first quote or backslash, where the level above proves a string is open. In prose a quote closes no
+ * string, whatever follows it.
  */
 function maskTailEnd(text, from, limit, decoded) {
   let at = from;
   while (at < limit) {
     const c = text[at];
     if (c === '\n' || c === '\r' || (decoded && (c === '"' || c === '\\'))) return at;
-    if (c === '"' && closesJsonString(text, at + 1)) return at;
     if (c === '\\') {
       let run = at;
       while (run < text.length && text[run] === '\\') run++;
-      if (run < text.length && text[run] === '"' && closesJsonString(text, run + 1)) return at;
       if ((run - at) % 2 === 1 && run < text.length && (text[run] === 'n' || text[run] === 'r')) return Math.min(run - 1, limit);
       at = Math.min(run, limit);
       continue;

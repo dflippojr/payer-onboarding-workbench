@@ -1739,6 +1739,8 @@ const CREDENTIAL_SHAPE_GRIDS = {
   'encoded-form-key-reading-grid': 72,
   'armor-word-gate-grid': 90,
   'prose-key-mask-tail-grid': 519,
+  'prose-key-mask-quote-grid': 294,
+  'prose-key-long-s-grid': 102,
 };
 
 for (const [name, rows] of Object.entries(CREDENTIAL_SHAPE_GRIDS)) {
