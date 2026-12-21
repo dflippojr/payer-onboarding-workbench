@@ -726,9 +726,10 @@ const FOLDED_FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map
  * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
  * quote, any separator class character and the colon, then separator class characters but a carriage return or line
  * feed. Its value follows (PROSE_VALUE). Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
- * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter.
+ * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter. A JSON
+ * escape letter before the key counts in either case, as under the Redactor's case-insensitive match.
  */
-const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbf]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
+const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbfNRTBF]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
 
 /** The value of a secret key in prose: the rest of the line, to a line break or a backslash that starts an escaped one. */
 const PROSE_VALUE = new RegExp(String.raw`(?:[^\r\n\\]|\\\\|\\(?![nr]))*`, 'yu');
