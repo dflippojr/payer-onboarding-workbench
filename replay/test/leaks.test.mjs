@@ -1630,6 +1630,26 @@ test('flags a second secret key on a line whose first value is already masked, a
   }
 });
 
+test('flags what follows a masked prose value on its line unless it is prose, and accepts it masked', () => {
+  const value = 'pr0s3Key-synth.42';
+  for (const first of ['client_secret: ', "'client_secret': "]) {
+    for (const after of [`${MASK} `, `'${MASK}' `, `"${MASK}" `, `${MASK}, `, `${MASK}; `, `${MASK}) `, `${MASK}\u00A0`]) {
+      for (const tail of [value, `'${value}'`, `"${value}"`, `see ${value}`]) {
+        for (const [text, out] of [[`${first}${after}${tail}`, `${first}${MASK}`],
+          [`${first}${after}${tail} password: ${value}`, `${first}${MASK} password: ${MASK}`],
+          [`config ${first}${after}${tail}\nnext line`, `config ${first}${MASK}\nnext line`]]) {
+          assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+          assert.deepEqual(shapeEntryPoints(out), [false, false, false, false, false], out);
+        }
+      }
+    }
+  }
+  for (const text of [`client_secret: ${MASK} see the docs`, `client_secret: ${MASK}, see the docs.`, `client_secret: ${MASK})`,
+    `client_secret: ${MASK}\nnext line`, `'client_secret': '${MASK}', 'password': '${MASK}'`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
 test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
   for (const key of ['client%FFsecret', 'client%80secret', 'client%C1%9Fsecret', 'client%C0secret', 'client%E2%80secret',
     'pass%FEword', 'api%C1%ADkey']) {
@@ -1641,7 +1661,8 @@ test('flags a form secret whose key any reading of invalid percent bytes spells,
 });
 
 test('reads the armor word as secret vocabulary whatever follows it, after a JSON-looking start that does not read', () => {
-  for (const word of ['-----BEGIN', '-----begin', '-----Begin']) {
+  // Also with a letter Java's ignore-case compare reads as one of the word's, as the Redactor reads it.
+  for (const word of ['-----BEGIN', '-----begin', '-----Begin', '-----BEG\u0131N', '-----beg\u0130n']) {
     for (const after of [' ', '\t', '\u00A0', '\n', '']) {
       const text = `note {"k": "${word}${after}PRIVATE KEY-----\nk3yM4t3r14l-synth-0003`;
       assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);

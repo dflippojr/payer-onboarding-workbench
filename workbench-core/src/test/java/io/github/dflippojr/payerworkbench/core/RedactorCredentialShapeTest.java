@@ -226,6 +226,38 @@ class RedactorCredentialShapeTest {
     }
 
     @Test
+    void masksWhatFollowsAMaskedProseValueOnItsLineUnlessItIsProseAndWritesTheGrid() throws Exception {
+        // What follows a prose key's masked value on its line, after the mask's terminators and up to the next secret
+        // key, is judged as a value is: blank or prose words are kept, anything else is masked with the value.
+        String value = "pr0s3Key-synth.42";
+        String mask = Redactor.MASK;
+        List<String[]> cases = new ArrayList<>();
+        for (String first : List.of("client_secret: ", "'client_secret': ")) {
+            for (String after : List.of(mask + " ", "'" + mask + "' ", "\"" + mask + "\" ", mask + ", ", mask + "; ",
+                    mask + ") ", mask + "\u00A0")) {
+                for (String tail : List.of(value, "'" + value + "'", "\"" + value + "\"", "see " + value)) {
+                    cases.add(new String[] {first + after + tail, first + mask});
+                    cases.add(new String[] {first + after + tail + " password: " + value,
+                            first + mask + " password: " + mask});
+                    cases.add(new String[] {"config " + first + after + tail + "\nnext line",
+                            "config " + first + mask + "\nnext line"});
+                }
+            }
+        }
+        // Blank or prose after the mask, to the line's end or the next key, stays as it is.
+        for (String kept : List.of("client_secret: " + mask + " see the docs", "client_secret: " + mask + ", see the docs.",
+                "client_secret: " + mask + ")", "client_secret: " + mask + "\nnext line",
+                "'client_secret': '" + mask + "', 'password': '" + mask + "'")) {
+            cases.add(new String[] {kept, kept});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((2 * 7 * 4 * 3 + 5) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("prose-key-mask-tail-grid", pairs);
+    }
+
+    @Test
     void masksAFormSecretWhoseKeyIsAnyReadingOfInvalidPercentBytesAndWritesTheGrid() throws Exception {
         // Percent escapes that are no UTF-8 are read every way a decoder may: as the characters of their bytes, as
         // nothing, or as the character an overlong spelling spells. A key that any reading spells as a secret field
@@ -255,13 +287,14 @@ class RedactorCredentialShapeTest {
     void readsTheArmorWordAsSecretVocabularyWhateverFollowsItAndWritesTheGrid() throws Exception {
         // After a JSON-looking start that does not read, the text is masked to its end when it holds secret
         // vocabulary. The armor word counts in any letter case whatever follows it: a space, a tab, a no-break space, a
-        // line break, a letter, or the end of the text. Before a space it opens a private key header too, cut short,
-        // so in JSON the whole text is masked.
+        // line break, a letter, or the end of the text, and with a letter that Java's ignore-case compare reads as
+        // one of the word's. Before a space it opens a private key header too, cut short, so in JSON the whole text is
+        // masked.
         String material = "k3yM4t3r14l-synth-0003";
         String masked = "note " + Redactor.MASK;
         List<String> wrong = new ArrayList<>();
         List<String[]> pairs = new ArrayList<>();
-        for (String word : List.of("-----BEGIN", "-----begin", "-----Begin")) {
+        for (String word : List.of("-----BEGIN", "-----begin", "-----Begin", "-----BEG\u0131N", "-----beg\u0130n")) {
             List<String> texts = new ArrayList<>();
             for (String after : List.of(" ", "\t", "\u00A0", "\n", "")) {
                 texts.add("note {\"k\": \"" + word + after + "PRIVATE KEY-----\n" + material);
@@ -273,7 +306,7 @@ class RedactorCredentialShapeTest {
                 for (int i = 0; i < inputs.size(); i++) {
                     String out = Redactor.redact(inputs.get(i));
                     pairs.add(new String[] {inputs.get(i), out});
-                    boolean header = text.contains(word + " ");
+                    boolean header = text.contains(word + " ") && word.chars().allMatch(c -> c < 128);
                     if (!(i > 0 && header ? Redactor.MASK : Canonical.of(expected.get(i))).equals(out)) {
                         wrong.add(JSON.writeValueAsString(List.of(inputs.get(i), out)));
                     }
@@ -281,7 +314,7 @@ class RedactorCredentialShapeTest {
             }
         }
         assertNoneWrong(wrong, pairs.size());
-        assertEquals(3 * 6 * 3, pairs.size());
+        assertEquals(5 * 6 * 3, pairs.size());
         RedactorTest.assertScannerGrid("armor-word-gate-grid", pairs);
     }
 
