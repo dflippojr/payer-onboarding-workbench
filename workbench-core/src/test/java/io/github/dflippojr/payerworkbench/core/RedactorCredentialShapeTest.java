@@ -254,38 +254,33 @@ class RedactorCredentialShapeTest {
     @Test
     void readsTheArmorWordAsSecretVocabularyWhateverFollowsItAndWritesTheGrid() throws Exception {
         // After a JSON-looking start that does not read, the text is masked to its end when it holds secret
-        // vocabulary. The armor word counts in any letter case whatever follows it: a tab, a no-break space, a line
-        // break, a letter, or the end of the text reads as the word in capitals and a space does.
+        // vocabulary. The armor word counts in any letter case whatever follows it: a space, a tab, a no-break space, a
+        // line break, a letter, or the end of the text. Before a space it opens a private key header too, cut short,
+        // so in JSON the whole text is masked.
         String material = "k3yM4t3r14l-synth-0003";
-        List<String[]> cases = new ArrayList<>();
-        for (String word : List.of("-----BEGIN", "-----begin", "-----Begin")) {
-            for (String after : List.of(" ", "\t", "\u00A0", "\n", "")) {
-                cases.add(new String[] {"note {\"k\": \"" + word + after + "PRIVATE KEY-----\n" + material,
-                        "note {\"k\": \"-----BEGIN PRIVATE KEY-----\n" + material});
-            }
-            cases.add(new String[] {"note {\"k\": " + word, "note {\"k\": -----BEGIN "});
-        }
+        String masked = "note " + Redactor.MASK;
         List<String> wrong = new ArrayList<>();
-        List<String> kept = new ArrayList<>();
         List<String[]> pairs = new ArrayList<>();
-        for (String[] plainCase : cases) {
-            List<String> inputs = carriers(plainCase[0]);
-            List<String> twins = carriers(plainCase[1]);
-            for (int i = 0; i < inputs.size(); i++) {
-                String out = Redactor.redact(inputs.get(i));
-                pairs.add(new String[] {inputs.get(i), out});
-                if (!out.equals(Redactor.redact(twins.get(i)))) {
-                    wrong.add(JSON.writeValueAsString(List.of(inputs.get(i), out)));
-                }
-                if (out.contains(material) || out.toLowerCase(Locale.ROOT).contains("-----begin")) {
-                    kept.add(inputs.get(i));
+        for (String word : List.of("-----BEGIN", "-----begin", "-----Begin")) {
+            List<String> texts = new ArrayList<>();
+            for (String after : List.of(" ", "\t", "\u00A0", "\n", "")) {
+                texts.add("note {\"k\": \"" + word + after + "PRIVATE KEY-----\n" + material);
+            }
+            texts.add("note {\"k\": " + word);
+            for (String text : texts) {
+                List<String> inputs = carriers(text);
+                List<String> expected = carriers(masked);
+                for (int i = 0; i < inputs.size(); i++) {
+                    String out = Redactor.redact(inputs.get(i));
+                    pairs.add(new String[] {inputs.get(i), out});
+                    boolean header = text.contains(word + " ");
+                    if (!(i > 0 && header ? Redactor.MASK : Canonical.of(expected.get(i))).equals(out)) {
+                        wrong.add(JSON.writeValueAsString(List.of(inputs.get(i), out)));
+                    }
                 }
             }
         }
-        assertEquals(List.of(), kept, () -> kept.size() + " of " + pairs.size() + " outputs keep key material or the"
-                + " armor word, first: " + kept.subList(0, Math.min(5, kept.size())));
         assertNoneWrong(wrong, pairs.size());
-        assertEquals("note " + Redactor.MASK, Redactor.redact("note {\"k\": -----begin"));
         assertEquals(3 * 6 * 3, pairs.size());
         RedactorTest.assertScannerGrid("armor-word-gate-grid", pairs);
     }

@@ -834,7 +834,10 @@ class RedactorTest {
                 "{\"b\":\"" + "\\".repeat(13 * n) + "\\\"kty\\\":1\"}",
                 // Members each quoted with a different number of backslashes after a kty (Codex security round 2),
                 // bare and as a recorded body in a report: every search is charged to its level's budget.
-                distinctBackslashCounts(k), nested(distinctBackslashCounts(k)));
+                distinctBackslashCounts(k), nested(distinctBackslashCounts(k)),
+                // Secret keys in prose on one line whose values are already the mask: each is read to its mask only.
+                ("password: " + Redactor.MASK + " ").repeat(n),
+                ("'client_secret': '" + Redactor.MASK + "', ").repeat(n));
         return texts;
     }
 

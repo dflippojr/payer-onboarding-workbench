@@ -99,9 +99,18 @@ public final class Redactor {
         return out == null ? text : new String(out);
     }
 
-    /** Whether {@code text} holds an armor header in any letter case ({@link #armorInCapitals}). */
-    static boolean holdsArmorHeader(String text) {
-        return armorInCapitals(text).contains(ARMOR_BEGIN);
+    /**
+     * Whether {@code text} holds the armor word {@code -----BEGIN} in any letter case, whatever follows it: a space, any
+     * other character or the end of the text. Fail closed: wider than the armor rules, which read a header only before
+     * its space.
+     */
+    static boolean holdsArmorWord(String text) {
+        for (int at = text.indexOf(ARMOR_DASHES); at >= 0; at = text.indexOf(ARMOR_DASHES, at + 1)) {
+            if (text.regionMatches(true, at + ARMOR_DASHES.length(), "BEGIN", 0, 5)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -416,7 +425,7 @@ public final class Redactor {
 
     /**
      * A form or query key spelled with letters, {@code _}, {@code -} and percent escapes (group 1), and its equals sign:
-     * a key some of whose characters are escapes is the name they spell ({@link #percentDecoded}), so
+     * a key some of whose characters are escapes is the name they spell ({@link #spellsSecretField}), so
      * {@code client%5Fsecret} is {@code client_secret} and its value is masked as {@link #FORM_SECRET} masks one. The key
      * starts where no letter, digit, separator or escape stands before it, or right after a JSON escape, as a word does
      * ({@link #WORD_START}); an escaped {@code &} spells no key boundary, as it is part of a value. Possessive, and a key
@@ -433,14 +442,19 @@ public final class Redactor {
      * A secret field name used as a key in prose, YAML-style ({@code client_secret: value}) or between single quotes
      * ({@code 'client_secret': 'value'}), with no JSON quoting: an optional single quote (group 1), the name as
      * {@link #FORM_SECRET_KEYS} reads one (group 2), the same quote, any of {@link #SEPARATOR_CHARACTERS} and the colon,
-     * the separator class characters after it but a carriage return or line feed (group 3), and the value (group 4):
-     * the rest of the line, however it is quoted, to a line break or a backslash that starts a JSON {@code \n} or
-     * {@code \r} escape, as {@link #HEADER_LINE} reads a value. The key starts where a word does, and not inside a
-     * longer name. A name between double quotes is a JSON member's ({@link #JSON_FIELD}).
+     * and the separator class characters after it but a carriage return or line feed (group 3); its value follows
+     * ({@link #PROSE_VALUE}). The key starts where a word does, and not inside a longer name. A name between double
+     * quotes is a JSON member's ({@link #JSON_FIELD}).
      */
     private static final Pattern PROSE_KEY = Pattern.compile("(?i)(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\\\[nrtbf]))('?+)("
-            + FORM_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)"
-            + "((?:[^\\r\\n\\\\]++|" + BACKSLASH.repeat(2) + "|" + BACKSLASH + "(?![nr]))*+)");
+            + FORM_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)");
+
+    /**
+     * The value of a {@link #PROSE_KEY}: the rest of the line, however it is quoted, to a line break or a backslash that
+     * starts a JSON {@code \n} or {@code \r} escape, as {@link #HEADER_LINE} reads a value.
+     */
+    private static final Pattern PROSE_VALUE = Pattern.compile("(?:[^\\r\\n\\\\]++|" + BACKSLASH.repeat(2) + "|"
+            + BACKSLASH + "(?![nr]))*+");
 
     /** A run of spaces and tabs, where the words of a value in prose split. */
     private static final Pattern SPACES = Pattern.compile("[ \\t]++");
@@ -449,11 +463,12 @@ public final class Redactor {
     private static final Pattern JSON_PUNCTUATION = Pattern.compile("[\\]}\\[{,:\\s]*+");
 
     /**
-     * The mask, alone or between a pair of quotes, then the end or a terminator (any of {@link #SEPARATOR_CHARACTERS},
-     * a quote, a comma, a semicolon, a closing bracket or a backslash): a prose key's value that is already masked.
+     * The mask, alone or between a pair of quotes, before the end or a terminator (any of {@link #SEPARATOR_CHARACTERS},
+     * a quote, a comma, a semicolon, a closing bracket or a backslash): a prose key's value that is already masked. Only
+     * the match itself is the masked value; what follows it is read again.
      */
     private static final Pattern QUOTED_MASK = Pattern.compile("([\"']?+)" + Pattern.quote(MASK)
-            + "\\1(?:\\z|[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\])");
+            + "\\1(?=\\z|[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\])");
 
     /** The spaces and tabs that end a value in prose. */
     private static final Pattern TRAILING_SPACES = Pattern.compile("[ \\t]++\\z");
@@ -792,13 +807,13 @@ public final class Redactor {
         }
         out = maskEscapedHeaderLines(out);
         boolean decoding = above != null;
-        out = PROSE_KEY.matcher(out).replaceAll(m -> maskProseKey(m, decoding));
+        out = maskProseKeys(out, decoding);
         return maskUnreadSecretNames(out, jwk);
     }
 
     /**
      * Masks the value of every form or query key {@link #ENCODED_FORM_KEY} finds whose escapes spell a secret field name
-     * ({@link #isSecretField}), keeping the key as spelled ({@code client%5Fsecret=[REDACTED]}). A key with no escape is
+     * under any reading of their bytes ({@link #spellsSecretField}), keeping the key as spelled ({@code client%5Fsecret=[REDACTED]}). A key with no escape is
      * {@link #FORM_SECRET}'s. A key that spells no secret name is read again from its next character, where a key after a
      * JSON escape may start.
      */
@@ -813,7 +828,7 @@ public final class Redactor {
         int from = 0;
         while (from < text.length() && key.find(from)) {
             String spelled = key.group(1);
-            if (spelled.indexOf('%') < 0 || !isSecretField(percentDecoded(spelled))) {
+            if (spelled.indexOf('%') < 0 || !spellsSecretField(spelled)) {
                 from = key.start() + 1;
                 continue;
             }
@@ -828,16 +843,47 @@ public final class Redactor {
     }
 
     /**
-     * A {@link #PROSE_KEY} match with its value masked: the key, its colon and the spaces after it are kept, and the
-     * rest of the line is the mask. A value that is blank, already the mask ({@link #QUOTED_MASK}), or prose is kept:
-     * every word in it one
-     * {@link #PROSE_WORD} reads, as after a scheme ({@code client_secret: see the docs}). In a {@code decoding} of a
-     * text's escapes, where the quotes of several levels meet, the value is judged to the first quote or backslash, the
-     * end of the string that held it, or if it opens with a quote, to the next quote; a quoted run of JSON's own
-     * punctuation there is the end of the strings, so the value is blank.
+     * Masks the value of every secret key in prose {@link #PROSE_KEY} finds: the key, its colon and the spaces after it
+     * are kept, and the rest of the line is the mask. A value that is blank or prose is kept: every word in it one
+     * {@link #PROSE_WORD} reads, as after a scheme ({@code client_secret: see the docs}). A value that is already the
+     * mask ({@link #QUOTED_MASK}) keeps only the mask, and the rest of its line is read again from there, so another key
+     * on the line is judged on its own. In a {@code decoding} of a text's escapes, where the quotes of several levels
+     * meet, the value is judged to the first quote or backslash, the end of the string that held it, or if it opens
+     * with a quote, to the next quote; a quoted run of JSON's own punctuation there is the end of the strings, so the
+     * value is blank.
      */
-    private static String maskProseKey(MatchResult m, boolean decoding) {
-        String value = m.group(4);
+    private static String maskProseKeys(String text, boolean decoding) {
+        Matcher key = PROSE_KEY.matcher(text);
+        Matcher value = PROSE_VALUE.matcher(text);
+        Matcher mask = QUOTED_MASK.matcher(text);
+        StringBuilder out = null;
+        int copied = 0;
+        int from = 0;
+        while (from < text.length() && key.find(from)) {
+            int at = key.end();
+            // A value already masked is read to the end of the mask only, before the rest of its line, so a line of
+            // masked keys is read once.
+            int quote = decoding && at < text.length() && text.charAt(at) == '"' ? 1 : 0;
+            if (mask.region(at + quote, text.length()).lookingAt()) {
+                from = mask.end();
+                continue;
+            }
+            value.region(at, text.length()).lookingAt();
+            from = value.end();
+            if (keepsProseValue(value.group(), decoding)) {
+                continue;
+            }
+            wrote(value.group(), MASK);
+            out = out == null ? new StringBuilder(text.length()) : out;
+            out.append(text, copied, at).append(MASK);
+            copied = from;
+        }
+        return out == null ? text : out.append(text, copied, text.length()).toString();
+    }
+
+    /** Whether a {@link #PROSE_VALUE} not already masked is kept: blank or prose ({@link #maskProseKeys}). */
+    private static boolean keepsProseValue(String spelled, boolean decoding) {
+        String value = spelled;
         if (decoding) {
             int from = value.startsWith("\"") ? 1 : 0;
             int end = from;
@@ -851,31 +897,93 @@ public final class Redactor {
             }
         }
         String words = TRAILING_SPACES.matcher(value).replaceFirst("");
-        if (words.isEmpty() || QUOTED_MASK.matcher(words).lookingAt()
-                || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches())) {
-            return Matcher.quoteReplacement(m.group());
+        return words.isEmpty() || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches());
+    }
+
+    /** How {@link #percentDecoded} reads bytes that are no UTF-8. */
+    enum Malformed {
+        /** Each such byte is the character of its value. */
+        BYTES,
+        /** Such bytes spell nothing. */
+        DROPPED,
+        /**
+         * A sequence that is well formed but not allowed (an overlong spelling, a surrogate) is the character it spells;
+         * any other such byte spells nothing.
+         */
+        LENIENT
+    }
+
+    /** The lowest code point a UTF-8 sequence with this many following bytes may spell. */
+    private static final int[] LOWEST_CODE_POINT = {0, 0x80, 0x800, 0x10000};
+
+    /**
+     * Whether a form key spelled with percent escapes spells a secret field name ({@link #isSecretField}) under any
+     * reading of its bytes that are no UTF-8 ({@link Malformed}). Fail closed: a decoder may read such bytes any of
+     * these ways, so a key one of them makes a secret name is one.
+     */
+    static boolean spellsSecretField(String key) {
+        for (Malformed reading : Malformed.values()) {
+            if (isSecretField(percentDecoded(key, reading))) {
+                return true;
+            }
         }
-        wrote(m.group(4), MASK);
-        return Matcher.quoteReplacement(m.group().substring(0, m.start(4) - m.start()) + MASK);
+        return false;
     }
 
     /**
-     * The text a form key spells: each percent escape is its byte, every other character the UTF-8 bytes of itself, and
-     * the bytes are read as UTF-8, a byte that is no part of a character as U+FFFD. {@link #ENCODED_FORM_KEY} matched
-     * the key, so each escape has its two hex digits.
+     * The text a form key spells: every character but an escape is itself, and each run of percent escapes is the
+     * UTF-8 its bytes spell, each sequence in it decoded on its own and bytes that are no UTF-8 read as {@code malformed}
+     * says. {@link #ENCODED_FORM_KEY} matched the key, so each escape has its two hex digits.
      */
-    static String percentDecoded(String key) {
-        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(key.length());
-        for (int i = 0; i < key.length(); i++) {
-            char c = key.charAt(i);
-            if (c == '%') {
-                bytes.write(Integer.parseInt(key, i + 1, i + 3, 16));
-                i += 2;
-            } else {
-                bytes.writeBytes(String.valueOf(c).getBytes(StandardCharsets.UTF_8));
+    static String percentDecoded(String key, Malformed malformed) {
+        StringBuilder out = new StringBuilder(key.length());
+        int[] bytes = new int[key.length() / 3];
+        int i = 0;
+        while (i < key.length()) {
+            if (key.charAt(i) != '%') {
+                out.append(key.charAt(i++));
+                continue;
             }
+            int count = 0;
+            for (; i < key.length() && key.charAt(i) == '%'; i += 3) {
+                bytes[count++] = Integer.parseInt(key, i + 1, i + 3, 16);
+            }
+            decodeRun(bytes, count, malformed, out);
         }
-        return bytes.toString(StandardCharsets.UTF_8);
+        return out.toString();
+    }
+
+    private static void decodeRun(int[] bytes, int count, Malformed malformed, StringBuilder out) {
+        for (int i = 0; i < count; ) {
+            int lead = bytes[i];
+            if (lead < 0x80) {
+                out.append((char) lead);
+                i++;
+                continue;
+            }
+            int more = lead >= 0xC0 && lead <= 0xDF ? 1 : lead >= 0xE0 && lead <= 0xEF ? 2
+                    : lead >= 0xF0 && lead <= 0xF7 ? 3 : -1;
+            int point = more < 0 ? -1 : lead & (0x3F >> more);
+            for (int k = 1; k <= more && point >= 0; k++) {
+                point = i + k < count && (bytes[i + k] & 0xC0) == 0x80 ? (point << 6) | (bytes[i + k] & 0x3F) : -1;
+            }
+            int length = point < 0 ? 1 : more + 1;
+            boolean surrogate = point >= 0xD800 && point <= 0xDFFF;
+            if (point >= 0 && point >= LOWEST_CODE_POINT[more] && point <= Character.MAX_CODE_POINT && !surrogate) {
+                out.appendCodePoint(point);
+            } else if (malformed == Malformed.BYTES) {
+                for (int k = i; k < i + length; k++) {
+                    out.append((char) bytes[k]);
+                }
+            } else if (malformed == Malformed.LENIENT && point >= 0 && point <= Character.MAX_CODE_POINT) {
+                if (surrogate) {
+                    out.append((char) point);
+                } else {
+                    out.appendCodePoint(point);
+                }
+            }
+            i += length;
+        }
     }
 
     /**
