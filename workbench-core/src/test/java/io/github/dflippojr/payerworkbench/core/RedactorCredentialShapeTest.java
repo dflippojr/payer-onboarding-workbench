@@ -332,10 +332,16 @@ class RedactorCredentialShapeTest {
         cases.add(new String[] {"{pa" + longS + longS + "word: \"" + value + "\"}", "{pa" + longS + longS + "word: " + mask});
         cases.add(new String[] {"Rotate the pa" + longS + longS + "word: once a year.",
                 "Rotate the pa" + longS + longS + "word: once a year."});
+        // Only the name folds: a key still starts after a JSON escape letter in either case.
+        for (char escape : "NRTBF".toCharArray()) {
+            cases.add(new String[] {"x\\" + escape + "password: " + value, "x\\" + escape + "password: " + mask});
+            cases.add(new String[] {"x\\" + escape + "'client_secret': '" + value + "'",
+                    "x\\" + escape + "'client_secret': " + mask});
+        }
         List<String> wrong = new ArrayList<>();
         List<String[]> pairs = judged(cases, wrong);
         assertNoneWrong(wrong, pairs.size());
-        assertEquals((15 * 2 + 4) * 3, pairs.size());
+        assertEquals((15 * 2 + 4 + 10) * 3, pairs.size());
         RedactorTest.assertScannerGrid("prose-key-long-s-grid", pairs);
     }
 

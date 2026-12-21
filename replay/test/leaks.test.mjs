@@ -1699,7 +1699,10 @@ test('flags a secret key in prose whose name spells s with the long s exactly wh
   }
   for (const [text, out] of [[`${longS}password: ${value}`, `${longS}password: ${MASK}`],
     [`x${longS}password: ${value}`, `x${longS}password: ${MASK}`],
-    [`{pa${longS}${longS}word: "${value}"}`, `{pa${longS}${longS}word: ${MASK}`]]) {
+    [`{pa${longS}${longS}word: "${value}"}`, `{pa${longS}${longS}word: ${MASK}`],
+    // Only the name folds: a key still starts after a JSON escape letter in either case.
+    ...[...'NRTBF'].flatMap(escape => [[`x\\${escape}password: ${value}`, `x\\${escape}password: ${MASK}`],
+      [`x\\${escape}'client_secret': '${value}'`, `x\\${escape}'client_secret': ${MASK}`]])]) {
     if (!shapeEntryPoints(text).every(Boolean)) wrong.push(`not flagged: ${text}`);
     if (shapeEntryPoints(out).some(Boolean)) wrong.push(`flagged: ${out}`);
   }
@@ -1740,7 +1743,7 @@ const CREDENTIAL_SHAPE_GRIDS = {
   'armor-word-gate-grid': 90,
   'prose-key-mask-tail-grid': 519,
   'prose-key-mask-quote-grid': 294,
-  'prose-key-long-s-grid': 102,
+  'prose-key-long-s-grid': 132,
 };
 
 for (const [name, rows] of Object.entries(CREDENTIAL_SHAPE_GRIDS)) {
