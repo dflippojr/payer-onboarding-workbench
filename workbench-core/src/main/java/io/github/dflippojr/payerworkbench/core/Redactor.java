@@ -439,16 +439,29 @@ public final class Redactor {
     private static final Pattern FORM_VALUE = Pattern.compile("(?:[^&\\s\"\\\\]++|" + BACKSLASH.repeat(2) + "|"
             + BACKSLASH + "(?![nrtbf\"]))*+");
 
+    /** U+017F LATIN SMALL LETTER LONG S, which Unicode case folding reads as {@code s}. */
+    static final char LONG_S = '\u017F';
+
+    /**
+     * {@link #FORM_SECRET_KEYS} with each {@code s} also as {@link #LONG_S}: a key in prose is read as the replay check
+     * reads one, with Unicode case folding, under which the long s and {@link #KELVIN} are the only characters other
+     * than ASCII letters that fold to a letter of a name. The fold is spelled out for these names only; every other
+     * pattern keeps the ASCII-only case-insensitive match, as the check's do.
+     */
+    private static final String PROSE_SECRET_KEYS = "[_-]*+(?:" + SECRET_FIELDS.stream()
+            .map(name -> lowerCasedTo(String.join("[_-]*+", name.split(""))).replace("s", "[s" + LONG_S + "]"))
+            .collect(Collectors.joining("|")) + ")[_-]*+";
+
     /**
      * A secret field name used as a key in prose, YAML-style ({@code client_secret: value}) or between single quotes
      * ({@code 'client_secret': 'value'}), with no JSON quoting: an optional single quote (group 1), the name as
-     * {@link #FORM_SECRET_KEYS} reads one (group 2), the same quote, any of {@link #SEPARATOR_CHARACTERS} and the colon,
+     * {@link #PROSE_SECRET_KEYS} reads one (group 2), the same quote, any of {@link #SEPARATOR_CHARACTERS} and the colon,
      * and the separator class characters after it but a carriage return or line feed (group 3); its value follows
      * ({@link #PROSE_VALUE}). The key starts where a word does, and not inside a longer name. A name between double
      * quotes is a JSON member's ({@link #JSON_FIELD}).
      */
     private static final Pattern PROSE_KEY = Pattern.compile("(?i)(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\\\[nrtbf]))('?+)("
-            + FORM_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)");
+            + PROSE_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)");
 
     /**
      * The value of a {@link #PROSE_KEY}: the rest of the line, however it is quoted, to a line break or a backslash that
@@ -879,6 +892,16 @@ public final class Redactor {
                     continue;
                 }
                 masked = terminators.end() + words.length();
+                if (found && masked == key.start()) {
+                    // The mask would join the next key's name and read as part of its own value: the rest of the line
+                    // is masked with the value, keys on it included.
+                    masked = maskTailEnd(text, tail, text.length(), decoding);
+                    while (masked > terminators.end()
+                            && (text.charAt(masked - 1) == ' ' || text.charAt(masked - 1) == '\t')) {
+                        masked--;
+                    }
+                    found = key.find(masked);
+                }
             } else {
                 value.region(at, text.length()).lookingAt();
                 masked = value.end();
@@ -897,9 +920,11 @@ public final class Redactor {
 
     /**
      * Where what follows a masked prose value ends, read from {@code from} up to {@code limit}, the next secret key: at a
-     * line break or a backslash that starts a JSON {@code \n} or {@code \r} escape, as {@link #PROSE_VALUE} ends; at a
-     * quote, escaped or not, that closes a JSON string (JSON punctuation follows it), so the JSON around a masked string
-     * stays as it is; and in a {@code decoding}, at the first quote or backslash, as the value is judged there.
+     * line break or a backslash that starts a JSON {@code \n} or {@code \r} escape, as {@link #PROSE_VALUE} ends, so it
+     * is never cut shorter than a value that is not masked; and in a {@code decoding}, at the first quote or backslash,
+     * as the value is judged there: only there does the level above prove that a string is open and closes at that
+     * quote. In prose a quote closes no string, whatever follows it, and JSON that reads is redacted on its tree, where
+     * the string's end is its own.
      */
     private static int maskTailEnd(String text, int from, int limit, boolean decoding) {
         int at = from;
@@ -908,16 +933,10 @@ public final class Redactor {
             if (c == '\n' || c == '\r' || decoding && (c == '"' || c == '\\')) {
                 return at;
             }
-            if (c == '"' && closesJsonString(text, at + 1)) {
-                return at;
-            }
             if (c == '\\') {
                 int run = at;
                 while (run < text.length() && text.charAt(run) == '\\') {
                     run++;
-                }
-                if (run < text.length() && text.charAt(run) == '"' && closesJsonString(text, run + 1)) {
-                    return at;
                 }
                 if ((run - at) % 2 == 1 && run < text.length() && (text.charAt(run) == 'n' || text.charAt(run) == 'r')) {
                     return Math.min(run - 1, limit);
@@ -928,18 +947,6 @@ public final class Redactor {
             at++;
         }
         return limit;
-    }
-
-    /**
-     * Whether JSON punctuation that follows a string's closing quote ({@code , : } ]}) stands at {@code at}, after JSON's
-     * whitespace.
-     */
-    private static boolean closesJsonString(String text, int at) {
-        int next = at;
-        while (next < text.length() && " \t\n\r".indexOf(text.charAt(next)) >= 0) {
-            next++;
-        }
-        return next < text.length() && ",:}]".indexOf(text.charAt(next)) >= 0;
     }
 
     /** Whether {@code words} is blank or prose: every word in it one {@link #PROSE_WORD} reads. */
