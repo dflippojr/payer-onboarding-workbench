@@ -708,19 +708,20 @@ function judgeEncodedFormKeys(text, scan) {
 
 /**
  * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
- * quote, any separator class character and the colon, then after separator class characters but a carriage return or
- * line feed the value (3), the rest of the line, to
- * a line break or a backslash that starts an escaped one.
+ * quote, any separator class character and the colon, then separator class characters but a carriage return or line
+ * feed. Its value follows (PROSE_VALUE).
  */
-const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbf]))('?)(${FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*((?:[^\r\n\\]|\\\\|\\(?![nr]))*)`, 'giu');
+const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbf]))('?)(${FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'giu');
+
+/** The value of a secret key in prose: the rest of the line, to a line break or a backslash that starts an escaped one. */
+const PROSE_VALUE = new RegExp(String.raw`(?:[^\r\n\\]|\\\\|\\(?![nr]))*`, 'yu');
 
 /**
- * Whether the value of a secret key in prose is one the Redactor leaves: blank, the mask ({@link QUOTED_MASK}), or
- * all-letter prose words. In
- * a decoding, where the quotes of several levels meet, the value ends at the first quote or backslash, or if it opens
- * with a quote at the next quote; quoted JSON punctuation there is the end of its strings.
+ * Whether the value of a secret key in prose, not already masked, is one the Redactor leaves: blank or all-letter prose
+ * words. In a decoding, where the quotes of several levels meet, the value ends at the first quote or backslash, or if
+ * it opens with a quote at the next quote; quoted JSON punctuation there is the end of its strings.
  */
-function keepsProseKey(spelled, decoded) {
+function keepsProseValue(spelled, decoded) {
   let value = spelled;
   if (decoded) {
     const from = value.startsWith('"') ? 1 : 0;
@@ -730,19 +731,33 @@ function keepsProseKey(spelled, decoded) {
     if (from > 0 && new RegExp(`^[\\]}[{,:${WS}]*$`).test(value)) value = '';
   }
   const words = value.replace(/[ \t]+$/, '');
-  return words === '' || QUOTED_MASK.test(words) || words.split(/[ \t]+/).every(word => /^[A-Za-z]{1,15}[.)]*$/.test(word));
+  return words === '' || words.split(/[ \t]+/).every(word => /^[A-Za-z]{1,15}[.)]*$/.test(word));
 }
 
 /**
- * The mask, alone or between a pair of quotes, then the end or a terminator (a separator class character, a quote, a
- * comma, a semicolon, a closing bracket or a backslash): a prose key's masked value.
+ * The mask, alone or between a pair of quotes, before the end or a terminator (a separator class character, a quote,
+ * a comma, a semicolon, a closing bracket or a backslash): a prose key's masked value. What follows it is read again.
  */
-const QUOTED_MASK = new RegExp(String.raw`^(["']?)\[REDACTED\]\1(?:$|${SEPARATOR_UNITS.all}|["',;)\]}\\])`);
+const QUOTED_MASK = new RegExp(String.raw`(["']?)\[REDACTED\]\1(?=$|${SEPARATOR_UNITS.all}|["',;)\]}\\])`, 'y');
 
-/** Flags each secret key in prose whose value is not one the Redactor leaves. */
+/**
+ * Flags each secret key in prose whose value is not one the Redactor leaves. A value already masked is read to the end
+ * of the mask only, so the rest of its line is read again and another key there is judged on its own; in a decoding,
+ * after the quote that opens it.
+ */
 function judgeProseKeys(text, scan, decoded) {
-  for (const m of text.matchAll(PROSE_KEY)) {
-    if (!keepsProseKey(m[3], decoded)) scan.flag('secret key in prose', m[0]);
+  PROSE_KEY.lastIndex = 0;
+  for (let m = PROSE_KEY.exec(text); m; m = PROSE_KEY.exec(text)) {
+    const at = m.index + m[0].length;
+    QUOTED_MASK.lastIndex = at + (decoded && text[at] === '"' ? 1 : 0);
+    if (QUOTED_MASK.test(text)) {
+      PROSE_KEY.lastIndex = QUOTED_MASK.lastIndex;
+      continue;
+    }
+    PROSE_VALUE.lastIndex = at;
+    const value = PROSE_VALUE.exec(text)[0];
+    PROSE_KEY.lastIndex = at + value.length;
+    if (!keepsProseValue(value, decoded)) scan.flag('secret key in prose', m[0] + value);
   }
 }
 
