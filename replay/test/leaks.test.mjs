@@ -1611,6 +1611,45 @@ test('flags key armor in any letter case, whole or cut short', () => {
   }
 });
 
+test('flags a second secret key on a line whose first value is already masked, after any terminator of the mask', () => {
+  for (const first of ['client_secret: ', "'client_secret': "]) {
+    for (const after of [`${MASK} `, `${MASK}\u00A0`, `${MASK}\t`, `'${MASK}' `, `'${MASK}', `, `"${MASK}" `, `${MASK}, `,
+      `${MASK}; `, `${MASK}) `, `${MASK}] `, `${MASK}} `, `${MASK}\\ `]) {
+      for (const second of ['password: ', "'password': "]) {
+        const text = `${first}${after}${second}pr0s3Key-synth.42`;
+        assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+        assert.deepEqual(shapeEntryPoints(`${first}${after}${second}${MASK}`), [false, false, false, false, false], text);
+      }
+    }
+  }
+  // A masked value with nothing but blank or prose after it is the Redactor's own output.
+  for (const text of [`client_secret: ${MASK}  `, `client_secret: ${MASK}, see the docs`,
+    `'client_secret': '${MASK}', 'password': '${MASK}'`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
+  for (const key of ['client%FFsecret', 'client%80secret', 'client%C1%9Fsecret', 'client%C0secret', 'client%E2%80secret',
+    'pass%FEword', 'api%C1%ADkey']) {
+    for (const text of [`${key}=f0rmS3cret-synth.42`, `grant_type=client_credentials&${key}=f0rmS3cret-synth.42&scope=read`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+      assert.deepEqual(shapeEntryPoints(text.replace('f0rmS3cret-synth.42', MASK)), [false, false, false, false, false], text);
+    }
+  }
+});
+
+test('reads the armor word as secret vocabulary whatever follows it, after a JSON-looking start that does not read', () => {
+  for (const word of ['-----BEGIN', '-----begin', '-----Begin']) {
+    for (const after of [' ', '\t', '\u00A0', '\n', '']) {
+      const text = `note {"k": "${word}${after}PRIVATE KEY-----\nk3yM4t3r14l-synth-0003`;
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+    }
+    assert.deepEqual(shapeEntryPoints(`note {"k": ${word}`), [true, true, true, true, true], word);
+  }
+  assert.deepEqual(shapeEntryPoints(`note ${MASK}`), [false, false, false, false, false]);
+});
+
 /** The credential shape grids, with their row counts. */
 const CREDENTIAL_SHAPE_GRIDS = {
   'scheme-separator-class-grid': 3006,

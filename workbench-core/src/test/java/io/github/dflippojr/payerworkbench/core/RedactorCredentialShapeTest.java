@@ -193,6 +193,103 @@ class RedactorCredentialShapeTest {
         RedactorTest.assertScannerGrid("prose-key-grid", pairs);
     }
 
+    @Test
+    void masksASecondSecretKeyOnALineWhoseFirstValueIsAlreadyMaskedAndWritesTheGrid() throws Exception {
+        // A value that is already the mask keeps only the mask itself: the rest of its line is read again, so a second
+        // secret key there is masked, after any terminator of the mask (a separator class character, a quote, a comma,
+        // a semicolon, a closing bracket or a backslash).
+        String value = "pr0s3Key-synth.42";
+        String mask = Redactor.MASK;
+        List<String[]> cases = new ArrayList<>();
+        for (String first : List.of("client_secret: ", "'client_secret': ")) {
+            for (String after : List.of(mask + " ", mask + "\u00A0", mask + "\t", "'" + mask + "' ", "'" + mask + "', ",
+                    "\"" + mask + "\" ", mask + ", ", mask + "; ", mask + ") ", mask + "] ", mask + "} ", mask + "\\ ")) {
+                for (String second : List.of("password: ", "'password': ")) {
+                    cases.add(new String[] {first + after + second + value, first + after + second + mask});
+                    cases.add(new String[] {first + after + second + "'" + value + "'", first + after + second + mask});
+                }
+            }
+        }
+        // The Redactor's own mask of a key block, then a second key on the line.
+        cases.add(new String[] {"private_key: -----BEGIN PRIVATE KEY----- k3yM4t3r14l-synth-0004 -----END PRIVATE KEY-----"
+                + " password: " + value, "private_key: " + mask + " password: " + mask});
+        // A masked value with nothing but blank or prose after it stays as it is.
+        for (String kept : List.of("client_secret: " + mask, "client_secret: " + mask + "  ",
+                "client_secret: " + mask + ", see the docs", "'client_secret': '" + mask + "', 'password': '" + mask + "'")) {
+            cases.add(new String[] {kept, kept});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((2 * 12 * 2 * 2 + 1 + 4) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("prose-key-after-mask-grid", pairs);
+    }
+
+    @Test
+    void masksAFormSecretWhoseKeyIsAnyReadingOfInvalidPercentBytesAndWritesTheGrid() throws Exception {
+        // Percent escapes that are no UTF-8 are read every way a decoder may: as the characters of their bytes, as
+        // nothing, or as the character an overlong spelling spells. A key that any reading spells as a secret field
+        // name is one, so its value is masked.
+        String value = "f0rmS3cret-synth.42";
+        List<String[]> cases = new ArrayList<>();
+        for (String key : List.of("client%FFsecret", "client%80secret", "client%C1%9Fsecret", "client%C0secret",
+                "client%E2%80secret", "pass%FEword", "api%C1%ADkey")) {
+            cases.add(new String[] {key + "=" + value, key + "=" + Redactor.MASK});
+            cases.add(new String[] {"grant_type=client_credentials&" + key + "=" + value + "&scope=read",
+                    "grant_type=client_credentials&" + key + "=" + Redactor.MASK + "&scope=read"});
+            cases.add(new String[] {"GET https://payer.example/token?" + key + "=" + value + " 200",
+                    "GET https://payer.example/token?" + key + "=" + Redactor.MASK + " 200"});
+        }
+        // No reading of these spells a secret name.
+        for (String kept : List.of("client%FFsecretx=" + value, "x%C0client_secret=" + value, "q=caf%E9&page=2")) {
+            cases.add(new String[] {kept, kept});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((7 * 3 + 3) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("encoded-form-key-reading-grid", pairs);
+    }
+
+    @Test
+    void readsTheArmorWordAsSecretVocabularyWhateverFollowsItAndWritesTheGrid() throws Exception {
+        // After a JSON-looking start that does not read, the text is masked to its end when it holds secret
+        // vocabulary. The armor word counts in any letter case whatever follows it: a tab, a no-break space, a line
+        // break, a letter, or the end of the text reads as the word in capitals and a space does.
+        String material = "k3yM4t3r14l-synth-0003";
+        List<String[]> cases = new ArrayList<>();
+        for (String word : List.of("-----BEGIN", "-----begin", "-----Begin")) {
+            for (String after : List.of(" ", "\t", "\u00A0", "\n", "")) {
+                cases.add(new String[] {"note {\"k\": \"" + word + after + "PRIVATE KEY-----\n" + material,
+                        "note {\"k\": \"-----BEGIN PRIVATE KEY-----\n" + material});
+            }
+            cases.add(new String[] {"note {\"k\": " + word, "note {\"k\": -----BEGIN "});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String> kept = new ArrayList<>();
+        List<String[]> pairs = new ArrayList<>();
+        for (String[] plainCase : cases) {
+            List<String> inputs = carriers(plainCase[0]);
+            List<String> twins = carriers(plainCase[1]);
+            for (int i = 0; i < inputs.size(); i++) {
+                String out = Redactor.redact(inputs.get(i));
+                pairs.add(new String[] {inputs.get(i), out});
+                if (!out.equals(Redactor.redact(twins.get(i)))) {
+                    wrong.add(JSON.writeValueAsString(List.of(inputs.get(i), out)));
+                }
+                if (out.contains(material) || out.toLowerCase(Locale.ROOT).contains("-----begin")) {
+                    kept.add(inputs.get(i));
+                }
+            }
+        }
+        assertEquals(List.of(), kept, () -> kept.size() + " of " + pairs.size() + " outputs keep key material or the"
+                + " armor word, first: " + kept.subList(0, Math.min(5, kept.size())));
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals("note " + Redactor.MASK, Redactor.redact("note {\"k\": -----begin"));
+        assertEquals(3 * 6 * 3, pairs.size());
+        RedactorTest.assertScannerGrid("armor-word-gate-grid", pairs);
+    }
+
     /** {@code text} with every armor line's letters in capitals, as the armor rules read it. */
     private static String armorInCapitals(String text) {
         return java.util.regex.Pattern.compile("(?i)-----(?:begin|end) [a-z0-9 ]*-----").matcher(text)
