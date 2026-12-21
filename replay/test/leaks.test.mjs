@@ -1406,6 +1406,7 @@ const HOSTILE = {
   'blank header lines': n => 'Cookie:\n'.repeat(n / 8),
   'masked form keys': n => `api_key=${MASK}&`.repeat(n / 19),
   'masked prose keys on one line': n => `client_secret: ${MASK} `.repeat(n / 26),
+  'quotes and backslashes after a masked prose value': n => `client_secret: ${MASK} ${'\\\\\\" '.repeat(n / 5)}`,
   'embedded values': n => 'log {"a":1} '.repeat(n / 12),
   'broken starts before masked keys': n => `{"password":"${MASK}" `.repeat(n / 25),
   'strings that spell kty': n => JSON.stringify(Array.from({ length: n / 30 }, (_, i) => ({ a: `kty${i}`, d: MASK }))),
@@ -1680,7 +1681,8 @@ const CREDENTIAL_SHAPE_GRIDS = {
   'armor-case-grid': 405,
   'prose-key-after-mask-grid': 303,
   'encoded-form-key-reading-grid': 72,
-  'armor-word-gate-grid': 54,
+  'armor-word-gate-grid': 90,
+  'prose-key-mask-tail-grid': 519,
 };
 
 for (const [name, rows] of Object.entries(CREDENTIAL_SHAPE_GRIDS)) {
