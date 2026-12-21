@@ -102,7 +102,8 @@ public final class Redactor {
     /**
      * Whether {@code text} holds the armor word {@code -----BEGIN} in any letter case, whatever follows it: a space, any
      * other character or the end of the text. Fail closed: wider than the armor rules, which read a header only before
-     * its space.
+     * its space. The letters are compared as {@link String#regionMatches(boolean, int, String, int, int)} compares them,
+     * which also reads U+0130 and U+0131 as {@code I}; the replay check reads the same letters.
      */
     static boolean holdsArmorWord(String text) {
         for (int at = text.indexOf(ARMOR_DASHES); at >= 0; at = text.indexOf(ARMOR_DASHES, at + 1)) {
@@ -842,43 +843,108 @@ public final class Redactor {
         return out == null ? text : out.append(text, copied, text.length()).toString();
     }
 
+    /** The terminators that may follow a masked value ({@link #QUOTED_MASK}), and separators, in a run. */
+    private static final Pattern MASK_TERMINATORS = Pattern.compile("[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\]*+");
+
     /**
      * Masks the value of every secret key in prose {@link #PROSE_KEY} finds: the key, its colon and the spaces after it
      * are kept, and the rest of the line is the mask. A value that is blank or prose is kept: every word in it one
      * {@link #PROSE_WORD} reads, as after a scheme ({@code client_secret: see the docs}). A value that is already the
-     * mask ({@link #QUOTED_MASK}) keeps only the mask, and the rest of its line is read again from there, so another key
-     * on the line is judged on its own. In a {@code decoding} of a text's escapes, where the quotes of several levels
-     * meet, the value is judged to the first quote or backslash, the end of the string that held it, or if it opens
-     * with a quote, to the next quote; a quoted run of JSON's own punctuation there is the end of the strings, so the
-     * value is blank.
+     * mask ({@link #QUOTED_MASK}) is read to the end of the mask; what follows it on the line, up to the next secret key
+     * ({@link #maskTailEnd}), is judged as a value is after the mask's terminators, and masked with the value unless
+     * it is blank or prose, so another key on the line is judged on its own. In a {@code decoding} of a text's escapes,
+     * where the quotes of several levels meet, the value is judged to the first quote or backslash, the end of the
+     * string that held it, or if it opens with a quote, to the next quote; a quoted run of JSON's own punctuation there
+     * is the end of the strings, so the value is blank. Each part of the text is read once.
      */
     private static String maskProseKeys(String text, boolean decoding) {
         Matcher key = PROSE_KEY.matcher(text);
         Matcher value = PROSE_VALUE.matcher(text);
         Matcher mask = QUOTED_MASK.matcher(text);
+        Matcher terminators = MASK_TERMINATORS.matcher(text);
         StringBuilder out = null;
         int copied = 0;
-        int from = 0;
-        while (from < text.length() && key.find(from)) {
+        boolean found = key.find();
+        while (found) {
             int at = key.end();
-            // A value already masked is read to the end of the mask only, before the rest of its line, so a line of
-            // masked keys is read once.
             int quote = decoding && at < text.length() && text.charAt(at) == '"' ? 1 : 0;
+            int masked;
             if (mask.region(at + quote, text.length()).lookingAt()) {
-                from = mask.end();
-                continue;
+                int tail = mask.end();
+                found = key.find(tail);
+                int stop = maskTailEnd(text, tail, found ? key.start() : text.length(), decoding);
+                terminators.region(tail, stop).lookingAt();
+                String words = TRAILING_SPACES.matcher(text.substring(terminators.end(), stop)).replaceFirst("");
+                if (keepsWords(words)) {
+                    continue;
+                }
+                masked = terminators.end() + words.length();
+            } else {
+                value.region(at, text.length()).lookingAt();
+                masked = value.end();
+                found = masked < text.length() && key.find(masked);
+                if (keepsProseValue(value.group(), decoding)) {
+                    continue;
+                }
             }
-            value.region(at, text.length()).lookingAt();
-            from = value.end();
-            if (keepsProseValue(value.group(), decoding)) {
-                continue;
-            }
-            wrote(value.group(), MASK);
+            wrote(text.substring(at, masked), MASK);
             out = out == null ? new StringBuilder(text.length()) : out;
             out.append(text, copied, at).append(MASK);
-            copied = from;
+            copied = masked;
         }
         return out == null ? text : out.append(text, copied, text.length()).toString();
+    }
+
+    /**
+     * Where what follows a masked prose value ends, read from {@code from} up to {@code limit}, the next secret key: at a
+     * line break or a backslash that starts a JSON {@code \n} or {@code \r} escape, as {@link #PROSE_VALUE} ends; at a
+     * quote, escaped or not, that closes a JSON string (JSON punctuation follows it), so the JSON around a masked string
+     * stays as it is; and in a {@code decoding}, at the first quote or backslash, as the value is judged there.
+     */
+    private static int maskTailEnd(String text, int from, int limit, boolean decoding) {
+        int at = from;
+        while (at < limit) {
+            char c = text.charAt(at);
+            if (c == '\n' || c == '\r' || decoding && (c == '"' || c == '\\')) {
+                return at;
+            }
+            if (c == '"' && closesJsonString(text, at + 1)) {
+                return at;
+            }
+            if (c == '\\') {
+                int run = at;
+                while (run < text.length() && text.charAt(run) == '\\') {
+                    run++;
+                }
+                if (run < text.length() && text.charAt(run) == '"' && closesJsonString(text, run + 1)) {
+                    return at;
+                }
+                if ((run - at) % 2 == 1 && run < text.length() && (text.charAt(run) == 'n' || text.charAt(run) == 'r')) {
+                    return Math.min(run - 1, limit);
+                }
+                at = Math.min(run, limit);
+                continue;
+            }
+            at++;
+        }
+        return limit;
+    }
+
+    /**
+     * Whether JSON punctuation that follows a string's closing quote ({@code , : } ]}) stands at {@code at}, after JSON's
+     * whitespace.
+     */
+    private static boolean closesJsonString(String text, int at) {
+        int next = at;
+        while (next < text.length() && " \t\n\r".indexOf(text.charAt(next)) >= 0) {
+            next++;
+        }
+        return next < text.length() && ",:}]".indexOf(text.charAt(next)) >= 0;
+    }
+
+    /** Whether {@code words} is blank or prose: every word in it one {@link #PROSE_WORD} reads. */
+    private static boolean keepsWords(String words) {
+        return words.isEmpty() || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches());
     }
 
     /** Whether a {@link #PROSE_VALUE} not already masked is kept: blank or prose ({@link #maskProseKeys}). */
@@ -896,8 +962,7 @@ public final class Redactor {
                 value = "";
             }
         }
-        String words = TRAILING_SPACES.matcher(value).replaceFirst("");
-        return words.isEmpty() || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches());
+        return keepsWords(TRAILING_SPACES.matcher(value).replaceFirst(""));
     }
 
     /** How {@link #percentDecoded} reads bytes that are no UTF-8. */

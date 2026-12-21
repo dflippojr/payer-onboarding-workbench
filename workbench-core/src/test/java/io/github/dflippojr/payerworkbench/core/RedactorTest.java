@@ -837,7 +837,9 @@ class RedactorTest {
                 distinctBackslashCounts(k), nested(distinctBackslashCounts(k)),
                 // Secret keys in prose on one line whose values are already the mask: each is read to its mask only.
                 ("password: " + Redactor.MASK + " ").repeat(n),
-                ("'client_secret': '" + Redactor.MASK + "', ").repeat(n));
+                ("'client_secret': '" + Redactor.MASK + "', ").repeat(n),
+                // What follows a masked value, read once: quotes and backslashes that close no JSON string.
+                "client_secret: " + Redactor.MASK + " " + "\\\\\\\" ".repeat(n));
         return texts;
     }
 
