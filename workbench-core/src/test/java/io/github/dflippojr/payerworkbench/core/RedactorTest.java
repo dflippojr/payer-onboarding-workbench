@@ -839,7 +839,10 @@ class RedactorTest {
                 ("password: " + Redactor.MASK + " ").repeat(n),
                 ("'client_secret': '" + Redactor.MASK + "', ").repeat(n),
                 // What follows a masked value, read once: quotes and backslashes that close no JSON string.
-                "client_secret: " + Redactor.MASK + " " + "\\\\\\\" ".repeat(n));
+                "client_secret: " + Redactor.MASK + " " + "\\\\\\\" ".repeat(n),
+                // Masked values each followed by a quote and a comma, and tails a mask would join to the next key.
+                ("password: " + Redactor.MASK + "\",").repeat(n),
+                ("password: " + Redactor.MASK + ";x;").repeat(n));
         return texts;
     }
 

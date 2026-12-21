@@ -258,6 +258,88 @@ class RedactorCredentialShapeTest {
     }
 
     @Test
+    void masksWhatFollowsAMaskedProseValueToItsLineEndUnlessAStringClosesThereAndWritesTheGrid() throws Exception {
+        // A quote and JSON punctuation after a masked prose value end nothing in prose: no string is open there, so
+        // what follows is judged to the line's end, as an unmasked value is. The mask may be the input's own or one an
+        // earlier rule wrote right after the colon (a token whose payload names a secret, a private key block). Where
+        // the line is JSON that reads, the string really closes at its quote and the rest of the document is kept.
+        String token = "pr0s3Key-synth.42";
+        String mask = Redactor.MASK;
+        String jwt = "eyJhbGciOiJub25lIn0.eyJwYXNzd29yZCI6InN5bnRoUHctMDAwMSJ9.c2ln";
+        String pem = "-----BEGIN PRIVATE KEY----- k3yM4t3r14l-synth-0005 -----END PRIVATE KEY-----";
+        List<String[]> cases = new ArrayList<>();
+        for (String source : List.of(mask, jwt, pem)) {
+            for (String quote : List.of("\"", "\\\"", "'\"")) {
+                for (String punctuation : List.of(",", ":", "}", "]", " , ")) {
+                    String after = "password: " + source + quote + punctuation;
+                    cases.add(new String[] {after + token, "password: " + mask});
+                    // A second key is judged on its own, unless the mask would join it: then the line is masked.
+                    cases.add(new String[] {after + "api_key: " + token, punctuation.equals(":") ? "password: " + mask
+                            : "password: " + mask + quote + punctuation + "api_key: " + mask});
+                }
+            }
+        }
+        // A quoted value closes its own quote; what follows it is still prose, judged to the line's end.
+        cases.add(new String[] {"password: \"" + mask + "\" x\"," + token, "password: " + mask});
+        cases.add(new String[] {"password: \"" + mask + "\", \"b\": \"" + token + "\"", "password: " + mask});
+        // A mask right before the next key would join the key's name: the rest of the line is masked with it.
+        for (String joined : List.of(";x;api_key: ", " x1:api_key: ", " t0k;_api_key: ")) {
+            cases.add(new String[] {"password: " + mask + joined + token, "password: " + mask});
+        }
+        // JSON that reads: the string closes at its quote, and the rest of the document is kept.
+        for (String kept : List.of("{\"note\":\"password: " + mask + "\",\"b\":\"" + token + "\"}",
+                "[\"password: " + mask + "\",\"" + token + "\"]",
+                "{\"a\":{\"note\":\"password: " + mask + "\"},\"b\":\"" + token + "\"}")) {
+            cases.add(new String[] {kept, kept});
+        }
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        for (String[] pair : pairs) {
+            if (!Redactor.redact(pair[1]).equals(pair[1])) {
+                wrong.add("not stable: " + JSON.writeValueAsString(pair));
+            }
+        }
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((3 * 3 * 5 * 2 + 2 + 3 + 3) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("prose-key-mask-quote-grid", pairs);
+    }
+
+    @Test
+    void masksASecretKeyInProseWhoseNameSpellsSWithTheLongSAndWritesTheGrid() throws Exception {
+        // U+017F LATIN SMALL LETTER LONG S folds to s in Unicode, as the check's reading of a prose key folds it: a
+        // secret name with any s spelled so is the name, and its value is masked. A long s before a name is no letter of
+        // a longer name, so the key still starts there.
+        String value = "pr0s3Key-synth.42";
+        String mask = Redactor.MASK;
+        String longS = "\u017F";
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        for (String name : List.of("client_secret", "access_token", "refresh_token", "password", "secret",
+                "client_assertion", "assertion")) {
+            for (int at = name.indexOf('s'); at >= 0; at = name.indexOf('s', at + 1)) {
+                names.add(name.substring(0, at) + longS + name.substring(at + 1));
+            }
+            names.add(name.replace("s", longS));
+        }
+        assertEquals(15, names.size());
+        List<String[]> cases = new ArrayList<>();
+        for (String name : names) {
+            cases.add(new String[] {name + ": " + value, name + ": " + mask});
+            cases.add(new String[] {"'" + name + "': '" + value + "'", "'" + name + "': " + mask});
+        }
+        cases.add(new String[] {longS + "password: " + value, longS + "password: " + mask});
+        cases.add(new String[] {"x" + longS + "password: " + value, "x" + longS + "password: " + mask});
+        // Object-literal spelling, which the check also reads as a key start.
+        cases.add(new String[] {"{pa" + longS + longS + "word: \"" + value + "\"}", "{pa" + longS + longS + "word: " + mask});
+        cases.add(new String[] {"Rotate the pa" + longS + longS + "word: once a year.",
+                "Rotate the pa" + longS + longS + "word: once a year."});
+        List<String> wrong = new ArrayList<>();
+        List<String[]> pairs = judged(cases, wrong);
+        assertNoneWrong(wrong, pairs.size());
+        assertEquals((15 * 2 + 4) * 3, pairs.size());
+        RedactorTest.assertScannerGrid("prose-key-long-s-grid", pairs);
+    }
+
+    @Test
     void masksAFormSecretWhoseKeyIsAnyReadingOfInvalidPercentBytesAndWritesTheGrid() throws Exception {
         // Percent escapes that are no UTF-8 are read every way a decoder may: as the characters of their bytes, as
         // nothing, or as the character an overlong spelling spells. A key that any reading spells as a secret field

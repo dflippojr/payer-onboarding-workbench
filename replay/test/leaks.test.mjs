@@ -1407,6 +1407,8 @@ const HOSTILE = {
   'masked form keys': n => `api_key=${MASK}&`.repeat(n / 19),
   'masked prose keys on one line': n => `client_secret: ${MASK} `.repeat(n / 26),
   'quotes and backslashes after a masked prose value': n => `client_secret: ${MASK} ${'\\\\\\" '.repeat(n / 5)}`,
+  'quotes and commas after masked prose values': n => `password: ${MASK}",`.repeat(n / 22),
+  'tails a mask would join to the next key': n => `password: ${MASK};x;`.repeat(n / 23),
   'embedded values': n => 'log {"a":1} '.repeat(n / 12),
   'broken starts before masked keys': n => `{"password":"${MASK}" `.repeat(n / 25),
   'strings that spell kty': n => JSON.stringify(Array.from({ length: n / 30 }, (_, i) => ({ a: `kty${i}`, d: MASK }))),
@@ -1649,6 +1651,60 @@ test('flags what follows a masked prose value on its line unless it is prose, an
     `client_secret: ${MASK}\nnext line`, `'client_secret': '${MASK}', 'password': '${MASK}'`]) {
     assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
   }
+});
+
+test('flags what follows a masked prose value to its line end unless a string closes there, and accepts it masked', () => {
+  // A quote and JSON punctuation after a masked prose value end nothing in prose: no string is open there.
+  const token = 'pr0s3Key-synth.42';
+  const missed = [];
+  for (const quote of ['"', '\\"', '\'"']) {
+    for (const punctuation of [',', ':', '}', ']', ' , ']) {
+      const after = `password: ${MASK}${quote}${punctuation}`;
+      for (const [text, out] of [[`${after}${token}`, `password: ${MASK}`],
+        [`${after}api_key: ${token}`, punctuation === ':' ? `password: ${MASK}` : `${after}api_key: ${MASK}`]]) {
+        if (!shapeEntryPoints(text).every(Boolean)) missed.push(text);
+        assert.deepEqual(shapeEntryPoints(out), [false, false, false, false, false], out);
+      }
+    }
+  }
+  for (const text of [`password: "${MASK}" x",${token}`, `password: "${MASK}", "b": "${token}"`,
+    `password: ${MASK};x;api_key: ${token}`, `password: ${MASK} t0k;_api_key: ${token}`]) {
+    if (!shapeEntryPoints(text).every(Boolean)) missed.push(text);
+  }
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} not flagged at every entry point`);
+  // A mask the Redactor wrote before a key it would otherwise join, and JSON that reads, where the string closes.
+  for (const text of [`password: ${MASK}`, `{"note":"password: ${MASK}","b":"${token}"}`, `["password: ${MASK}","${token}"]`,
+    `{"a":{"note":"password: ${MASK}"},"b":"${token}"}`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags a secret key in prose whose name spells s with the long s exactly where the Redactor masks one', () => {
+  // U+017F folds to s: a secret name with any s spelled so is the name. A long s before a name is no letter of a
+  // longer name, so the key still starts there, as the Redactor reads it.
+  const value = 'pr0s3Key-synth.42';
+  const longS = '\u017F';
+  const names = new Set();
+  for (const name of ['client_secret', 'access_token', 'refresh_token', 'password', 'secret', 'client_assertion', 'assertion']) {
+    for (let at = name.indexOf('s'); at >= 0; at = name.indexOf('s', at + 1)) names.add(name.slice(0, at) + longS + name.slice(at + 1));
+    names.add(name.replaceAll('s', longS));
+  }
+  assert.equal(names.size, 15);
+  const wrong = [];
+  for (const name of names) {
+    for (const [text, out] of [[`${name}: ${value}`, `${name}: ${MASK}`], [`'${name}': '${value}'`, `'${name}': ${MASK}`]]) {
+      if (!shapeEntryPoints(text).every(Boolean)) wrong.push(`not flagged: ${text}`);
+      if (shapeEntryPoints(out).some(Boolean)) wrong.push(`flagged: ${out}`);
+    }
+  }
+  for (const [text, out] of [[`${longS}password: ${value}`, `${longS}password: ${MASK}`],
+    [`x${longS}password: ${value}`, `x${longS}password: ${MASK}`],
+    [`{pa${longS}${longS}word: "${value}"}`, `{pa${longS}${longS}word: ${MASK}`]]) {
+    if (!shapeEntryPoints(text).every(Boolean)) wrong.push(`not flagged: ${text}`);
+    if (shapeEntryPoints(out).some(Boolean)) wrong.push(`flagged: ${out}`);
+  }
+  assert.deepEqual(shapeEntryPoints(`Rotate the pa${longS}${longS}word: once a year.`), [false, false, false, false, false]);
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong`);
 });
 
 test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
