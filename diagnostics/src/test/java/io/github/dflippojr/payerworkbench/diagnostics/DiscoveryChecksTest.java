@@ -256,6 +256,21 @@ class DiscoveryChecksTest {
             assertOnly(new DiscoveryServicesCheck(Set.of("order-sign")).evaluate(run.build()), Severity.PASS);
         }
 
+        /**
+         * The redactor masks a signature over the whole base64 alphabet, so what made the id unsafe is gone from the
+         * recorded body. The run judges the id as the payer sent it ({@code RunAttempt}) and still fails.
+         */
+        @org.junit.jupiter.params.ParameterizedTest
+        @org.junit.jupiter.params.provider.ValueSource(strings = {"c2+ln", "c2/ln", "c2ln=", "+c2ln", "/c2ln", "=c2ln"})
+        void aJwtShapedIdWithABase64SignatureIsMaskedAndNotCalledUnsafe(String signature) {
+            String id = "eyJhbGci.eyJpc3Mi." + signature;
+            assertEquals(false, DiscoveryServicesCheck.isUrlSafeServiceId(id));
+            var run = healthy();
+            run.discovery = discovery(200, "{\"services\":[{\"hook\":\"order-sign\",\"id\":\"" + id + "\"}]}");
+            Finding f = assertOnly(new DiscoveryServicesCheck(Set.of("order-sign")).evaluate(run.build()), Severity.PASS);
+            assertTrue(f.evidence().contains("eyJhbGci.eyJpc3Mi.[REDACTED] -> order-sign"), f.evidence());
+        }
+
         /** The body can be 4 MiB, and no HTTP timeout bounds the matching. Calls the helper, as the fixture redacts. */
         @org.junit.jupiter.params.ParameterizedTest
         @org.junit.jupiter.params.provider.ValueSource(strings = {"eyJ", "eyJ-"})

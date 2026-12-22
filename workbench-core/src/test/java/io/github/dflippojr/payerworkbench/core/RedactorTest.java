@@ -842,7 +842,15 @@ class RedactorTest {
                 "client_secret: " + Redactor.MASK + " " + "\\\\\\\" ".repeat(n),
                 // Masked values each followed by a quote and a comma, and tails a mask would join to the next key.
                 ("password: " + Redactor.MASK + "\",").repeat(n),
-                ("password: " + Redactor.MASK + ";x;").repeat(n));
+                ("password: " + Redactor.MASK + ";x;").repeat(n),
+                // Signatures over the whole base64 alphabet: one long one, plain and escaped, many short ones, each
+                // right behind the one before, and a long run of backslashes that spells no signature character.
+                "eyJhIjoxfQ.eyJiIjoyfQ." + "+/=".repeat(3 * n),
+                "eyJhIjoxfQ.eyJiIjoyfQ." + "\\u002B\\/".repeat(n),
+                "eyJhIjoxfQ.eyJiIjoyfQ.+a/b= ".repeat(n),
+                "eyJhIjoxfQ.eyJiIjoyfQ.a+".repeat(n),
+                "eyJhIjoxfQ.eyJiIjoyfQ.a+b.".repeat(n),
+                ("eyJhIjoxfQ.eyJiIjoyfQ." + "\\".repeat(64)).repeat(n / 8));
         return texts;
     }
 
@@ -5174,6 +5182,255 @@ class RedactorTest {
         String out = assertTimeout(Duration.ofSeconds(1), () -> Redactor.redact(input));
 
         assertEquals("eyJ-".repeat(40_000) + ".claims." + Redactor.MASK, out);
+    }
+
+    /** Every scheme an {@code Authorization}-style value keeps, as the class documents the list. */
+    private static final List<String> LISTED_SCHEMES = List.of("Basic", "Bearer", "Concealed", "Digest", "DPoP", "GNAP",
+            "HOBA", "Mutual", "Negotiate", "OAuth", "PrivateToken", "SCRAM-SHA-1", "SCRAM-SHA-256", "vapid", "Token",
+            "NTLM", "AWS4-HMAC-SHA256");
+
+    private static final List<String> AUTHORIZATION_NAMES = List.of("Authorization", "authorization", "AUTHORIZATION",
+            "Proxy-Authorization", "proxy-authorization", "pRoXy-AuThOrIzAtIoN");
+
+    /** What the header map keeps of {@code value}, after a check that the tree keeps the same of it. */
+    private static String redactedHeader(String name, String value) {
+        String out = Redactor.redactHeaders(Map.of(name, List.of(value))).get(name).getFirst();
+        assertEquals(((Map<?, ?>) Redactor.redactTree(Map.of(name, value))).get(name), out, name);
+        return out;
+    }
+
+    @Test
+    void masksAnAuthorizationHeaderWholeWhoseFirstWordIsNoListedScheme() {
+        for (String name : AUTHORIZATION_NAMES) {
+            for (String separator : List.of(" ", "  ", "\t")) {
+                String value = "x" + randomToken() + separator + "more words";
+                String out = Redactor.redactHeaders(Map.of(name, List.of(value))).get(name).getFirst();
+                assertEquals(Redactor.MASK, out, name);
+                assertEquals(Redactor.MASK, redactedHeader(name, value), name);
+            }
+        }
+    }
+
+    @Test
+    void keepsEveryListedSchemeOfAnAuthorizationHeaderAsItWasSent() {
+        for (String name : AUTHORIZATION_NAMES) {
+            for (String listed : LISTED_SCHEMES) {
+                StringBuilder mixed = new StringBuilder();
+                for (int i = 0; i < listed.length(); i++) {
+                    char c = listed.charAt(i);
+                    mixed.append(i % 2 == 0 ? Character.toLowerCase(c) : Character.toUpperCase(c));
+                }
+                for (String scheme : List.of(listed, listed.toLowerCase(Locale.ROOT), listed.toUpperCase(Locale.ROOT), mixed.toString())) {
+                    assertEquals(scheme + " " + Redactor.MASK, redactedHeader(name, scheme + " " + randomToken()), name);
+                    assertEquals(Redactor.MASK, redactedHeader(name, scheme), name);
+                }
+            }
+        }
+        // The value is stripped first, and a tab separates a scheme as a space does.
+        assertEquals(List.of("Bearer " + Redactor.MASK, "Bearer " + Redactor.MASK), Redactor.redactHeaders(
+                Map.of("Authorization", List.of(" \u2003Bearer " + randomToken() + " ", "Bearer\t" + randomToken()))).get("Authorization"));
+    }
+
+    /** The characters of the base64 alphabet that base64url lacks. */
+    private static final List<String> BASE64_SYMBOLS = List.of("+", "/", "=");
+
+    /** An unsigned token's header and payload, with both dots: a signature may follow. */
+    private static String unsigned(String claims) {
+        return b64url("{\"alg\":\"none\"}") + "." + b64url(claims) + ".";
+    }
+
+    /** Signatures that hold {@code symbol}, however it is spelled, at the start, in the middle and at the end. */
+    private static List<String> signaturesWith(String symbol) {
+        String a = randomToken();
+        String b = randomToken();
+        return List.of(symbol + a, a + symbol + b, a + symbol, a + symbol + symbol, symbol, symbol + a + symbol + b + symbol);
+    }
+
+    /** {@code symbol}'s JSON escapes, in either hex case, one to four backslashes deep. */
+    private static List<String> escapesOf(String symbol) {
+        List<String> escapes = new ArrayList<>();
+        for (int depth = 1; depth <= 4; depth++) {
+            String backslashes = "\\".repeat(depth);
+            String hex = Integer.toHexString(symbol.charAt(0));
+            escapes.add(backslashes + "u00" + hex);
+            escapes.add(backslashes + "u00" + hex.toUpperCase(Locale.ROOT));
+            if (symbol.equals("/")) {
+                escapes.add(backslashes + "/");
+            }
+        }
+        return escapes;
+    }
+
+    /** Fails with the name of every case of {@code expected} that does not redact to its text, never with a text. */
+    private static void assertAllRedactTo(Map<String, String[]> expected) {
+        List<String> wrong = new ArrayList<>();
+        expected.forEach((name, pair) -> {
+            if (!pair[1].equals(Redactor.redact(pair[0])) || !pair[1].equals(Redactor.redact(pair[1]))) {
+                wrong.add(name);
+            }
+        });
+        assertEquals(List.of(), wrong, wrong.size() + " of " + expected.size() + " cases are wrong");
+    }
+
+    @Test
+    void masksASignatureOverTheWholeBase64Alphabet() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        Map<String, String[]> cases = new LinkedHashMap<>();
+        for (String symbol : BASE64_SYMBOLS) {
+            List<String> signatures = signaturesWith(symbol);
+            for (int i = 0; i < signatures.size(); i++) {
+                String in = token + signatures.get(i);
+                String out = token + Redactor.MASK;
+                String name = symbol + " in signature " + i;
+                cases.put(name + ", alone", new String[] {in, out});
+                cases.put(name + ", in text", new String[] {"sent " + in + " today", "sent " + out + " today"});
+                cases.put(name + ", in JSON", new String[] {"{\"note\":\"" + in + "\"}", "{\"note\":\"" + out + "\"}"});
+                cases.put(name + ", in JSON in JSON", new String[] {nested("{\"note\":\"" + in + "\"}"),
+                    Canonical.of(nested("{\"note\":\"" + out + "\"}"))});
+            }
+        }
+        assertAllRedactTo(cases);
+    }
+
+    @Test
+    void masksASignatureWhoseBase64SymbolsAreJsonEscapesInTextThatIsNotJson() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        Map<String, String[]> cases = new LinkedHashMap<>();
+        for (String symbol : BASE64_SYMBOLS) {
+            for (String escape : escapesOf(symbol)) {
+                List<String> signatures = signaturesWith(escape);
+                for (int i = 0; i < signatures.size(); i++) {
+                    String in = token + signatures.get(i);
+                    String out = token + Redactor.MASK;
+                    cases.put(escape + " in signature " + i, new String[] {"sent " + in + " today", "sent " + out + " today"});
+                    cases.put(escape + " in signature " + i + ", at the end", new String[] {in, out});
+                }
+            }
+        }
+        assertAllRedactTo(cases);
+    }
+
+    @Test
+    void masksATokenWithASecretClaimWholeThroughItsBase64Signature() {
+        String secret = unsigned("{\"client_secret\":\"" + randomToken() + "\"}");
+        String secretInHeader = b64url("{\"alg\":\"none\",\"client_secret\":\"" + randomToken() + "\"}") + "."
+                + b64url("{\"sub\":\"synthetic\"}") + ".";
+        Map<String, String[]> cases = new LinkedHashMap<>();
+        for (String symbol : BASE64_SYMBOLS) {
+            List<String> spellings = new ArrayList<>(escapesOf(symbol));
+            spellings.addFirst(symbol);
+            for (String spelling : spellings) {
+                List<String> signatures = signaturesWith(spelling);
+                for (int i = 0; i < signatures.size(); i++) {
+                    cases.put(spelling + " in signature " + i + ", secret payload",
+                            new String[] {"sent " + secret + signatures.get(i) + " today", "sent " + Redactor.MASK + " today"});
+                    cases.put(spelling + " in signature " + i + ", secret header",
+                            new String[] {"sent " + secretInHeader + signatures.get(i) + " today", "sent " + Redactor.MASK + " today"});
+                }
+            }
+        }
+        // The mask runs to the end of the run of token characters, so the last signature in it is masked to its end too.
+        cases.put("a token behind the masked one", new String[] {
+            secret + "ab." + unsigned("{\"sub\":\"synthetic\"}") + "ab+cd now", Redactor.MASK + " now"});
+        assertAllRedactTo(cases);
+    }
+
+    @Test
+    void masksEveryTokenBehindASignatureOverTheWholeBase64Alphabet() {
+        String first = unsigned("{\"sub\":\"first\"}");
+        String second = unsigned("{\"sub\":\"second\"}");
+        String third = unsigned("{\"sub\":\"third\"}");
+        String m = Redactor.MASK;
+        Map<String, String[]> cases = new LinkedHashMap<>();
+        for (String symbol : BASE64_SYMBOLS) {
+            List<String> spellings = new ArrayList<>(escapesOf(symbol));
+            spellings.addFirst(symbol);
+            for (String spelling : spellings) {
+                List<String> signatures = signaturesWith(spelling);
+                for (int i = 0; i < signatures.size(); i++) {
+                    String signature = signatures.get(i);
+                    String name = spelling + " in signature " + i;
+                    cases.put(name + ", two tokens", new String[] {first + signature + "." + second + signature,
+                        first + m + "." + second + m});
+                    cases.put(name + ", three tokens", new String[] {first + signature + "." + second + signature + "." + third + "ab now",
+                        first + m + "." + second + m + "." + third + m + " now"});
+                    cases.put(name + ", a dot at the end", new String[] {first + signature + ".", first + m + "."});
+                    cases.put(name + ", a space between", new String[] {first + signature + " " + second + signature,
+                        first + m + " " + second + m});
+                    cases.put(name + ", a masked token first", new String[] {first + m + "." + second + signature,
+                        first + m + "." + second + m});
+                }
+            }
+        }
+        assertAllRedactTo(cases);
+    }
+
+    /**
+     * What stands right behind a signature and starts in what may be the signature's own characters is still masked: a
+     * second token, whose header the first signature runs over, and a secret key, whose value the key's rule masks.
+     */
+    @Test
+    void masksWhatStartsInsideASignatureOverTheWholeBase64Alphabet() {
+        String first = unsigned("{\"sub\":\"first\"}");
+        List<String> left = new ArrayList<>();
+        int judged = 0;
+        for (String symbol : BASE64_SYMBOLS) {
+            List<String> spellings = new ArrayList<>(escapesOf(symbol));
+            spellings.addFirst(symbol);
+            for (String spelling : spellings) {
+                String a = "FAKEa" + randomToken();
+                String b = "FAKEb" + randomToken();
+                Map<String, String> tails = new LinkedHashMap<>();
+                tails.put("a token", unsigned("{\"sub\":\"second\"}") + b);
+                tails.put("a token whose payload is spaced", unsigned("{ \"sub\":\"second\"}") + b);
+                tails.put("two tokens", unsigned("{\"sub\":\"second\"}") + a + spelling + unsigned("{\"sub\":\"third\"}") + b);
+                tails.put("a token with a secret claim", unsigned("{\"password\":\"x\"}") + b);
+                tails.put("a form key", "password=" + a + "." + b);
+                tails.put("a form key and a symbol", "client_secret=" + a + "!" + b);
+                tails.put("a percent-encoded form key", "c%6Cient_secret=" + a + "." + b);
+                tails.put("a key in prose", "password: " + a + "." + b);
+                tails.put("a key spelled with an escape", "pass\\u0077ord=" + a + "." + b);
+                tails.put("a single-quoted key", "'secret': '" + a + "." + b + "'");
+                tails.put("a token and a single-quoted key", unsigned("{\"password\":\"x\"}") + "ab'secret': '" + a + "." + b + "'");
+                tails.put("a scheme", "Bearer " + a + "." + b);
+                for (Map.Entry<String, String> tail : tails.entrySet()) {
+                    for (String signature : List.of("", "ab", "ab" + spelling + "cd")) {
+                        for (String end : List.of("", " now")) {
+                            String text = "sent " + first + signature + spelling + tail.getValue() + end;
+                            for (String in : List.of(text, "{\"note\":" + JSON.writeValueAsString(text) + "}",
+                                    nested("{\"note\":" + JSON.writeValueAsString(text) + "}"))) {
+                                String out = Redactor.redact(in);
+                                judged++;
+                                if (out.contains(a) || out.contains(b)) {
+                                    left.add(tail.getKey() + " behind " + spelling + " after '" + signature + "'" + end);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), left, left.size() + " of " + judged + " cases keep a credential");
+    }
+
+    /** A key inside a signature's own run, whose value only starts in the signature's characters: the text is the mask. */
+    @Test
+    void masksTheWholeTextWhenASignatureRunsOverASecretKeyInItsRun() {
+        for (String key : List.of("password=", "client_secret=", "api-key=")) {
+            String text = "sent " + unsigned("{\"sub\":\"first\"}") + "ab-" + key + randomToken() + "!" + randomToken();
+            assertEquals(Redactor.MASK, Redactor.redact(text), key);
+        }
+    }
+
+    @Test
+    void keepsAUrlPathAndATokenWithNoSecondDotAsTheyAre() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        String cut = token.substring(0, token.length() - 1);
+        for (String text : List.of("https://payer.example.test/a/b=c+d/e.f.g", "see /cds-services/a.b.c/d=1",
+                "sent " + token + " today", "sent " + token, "sent " + token + ". Then", "sent " + token + "\\n next",
+                "sent " + cut + "/path", "sent " + cut + "=")) {
+            assertEquals(text, Redactor.redact(text));
+        }
     }
 
     private static String randomToken() {

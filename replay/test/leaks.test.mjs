@@ -287,6 +287,57 @@ test('invariant 3: flags a JWT signature and accepts the token with its signatur
   assertFlagged(`id-${token}`);
 });
 
+// A signature is base64 or base64url: +, / and = are its characters too, also spelled as JSON escapes.
+
+/** Each base64 symbol base64url lacks, plain and as its JSON escapes in either hex case at several depths. */
+const SYMBOL_SPELLINGS = ['+', '/', '='].flatMap(symbol => {
+  const hex = symbol.charCodeAt(0).toString(16);
+  const escapes = [1, 2, 3, 4].flatMap(depth => [`u00${hex}`, `u00${hex.toUpperCase()}`, ...(symbol === '/' ? ['/'] : [])]
+    .map(spelled => '\\'.repeat(depth) + spelled));
+  return [symbol, ...new Set(escapes)];
+});
+
+/** The names of the entry points that find a leak in `text`: the text itself, a file that records it, and that file parsed. */
+const flaggedBy = text => [['text', findTextLeaks(text)], ['file', invariants.findFileLeaks(JSON.stringify({ responseBody: text }))],
+  ['json', findJsonLeaks({ responseBody: text })]].filter(([, leaks]) => leaks.length > 0).map(([entry]) => entry);
+
+test('invariant 3: flags a JWT signature over the whole base64 alphabet, plain and JSON-escaped, at every entry point', () => {
+  const token = jwt({ alg: 'none' }, { sub: 'fake' }, '');
+  const missed = [];
+  for (const symbol of SYMBOL_SPELLINGS) {
+    for (const [place, signature] of [['start', `${symbol}FAKEsig`], ['middle', `FAKE${symbol}sig`], ['end', `FAKEsig${symbol}`], ['alone', symbol]]) {
+      for (const [before, after] of [['', ''], ['sent ', ' today'], ['', '.'], ['{"note":"', '"}']]) {
+        // In the JSON string, three backslashes before a u escape spell a backslash and the symbol, which is no escape of it.
+        if (before.startsWith('{') && /^\\{3}u/.test(symbol)) continue;
+        const entries = flaggedBy(`${before}${token}${signature}${after}`);
+        if (entries.length < 3) missed.push(`${symbol} at the ${place} in ${before}...${after}: flagged by ${entries}`);
+      }
+    }
+    // A second token behind the first, whose own signature is masked or missing.
+    for (const between of [`${MASK}.`, `${MASK} `, ' ', '. ']) {
+      const entries = flaggedBy(`${token}${between}${token}${symbol}FAKEsig`);
+      if (entries.length < 3) missed.push(`${symbol} in a second token behind ${between}: flagged by ${entries}`);
+    }
+  }
+  assert.deepEqual(missed, []);
+});
+
+test('invariant 3: accepts every form the Redactor writes for a signature over the whole base64 alphabet', () => {
+  // The outputs RedactorTest pins for such signatures, and masks that follow one directly.
+  const [first, second, third] = ['first', 'second', 'third'].map(sub => jwt({ alg: 'none' }, { sub }, ''));
+  for (const out of [`${first}${MASK}`, MASK, `${first}${MASK}.${second}${MASK}`, `${first}${MASK}.${second}${MASK}.${third}${MASK}`,
+    `${first}${MASK}.`, `${first}${MASK} ${second}${MASK}`, `${first}${MASK}.${second.split('.')[1]}.${MASK}`,
+    `${first}${MASK}${MASK}`, `${first}${MASK}: ${MASK}`, `${first} and ${second}`]) {
+    for (const text of [out, `sent ${out} today`, JSON.stringify({ note: out }), JSON.stringify({ body: JSON.stringify({ note: out }) })]) {
+      assert.deepEqual(flaggedBy(text), [], text);
+    }
+  }
+  const token = jwt({ alg: 'none' }, { sub: 'fake' }, '');
+  for (const text of ['https://payer.example.test/a/b=c+d/e.f.g', `sent ${token}`, `sent ${token} today`, `${token.slice(0, -1)}/path`]) {
+    assertAccepted(text);
+  }
+});
+
 test('invariant 3: flags a JWT whose header or payload holds a secret once decoded', () => {
   const secretClaims = [{ client_secret: 's3cr3t' }, { ctx: { password: 's3cr3t' } }, { jwk: { kty: 'RSA', d: 's3cr3t' } },
     { note: 'Bearer FAKE-credential-0002' }, { pem: '-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----' },
@@ -1392,6 +1443,10 @@ const HOSTILE = {
   'a backslash run': n => `x${'\\'.repeat(n)}`,
   'token runs': n => 'eyJ-'.repeat(n / 4),
   'token pieces': n => 'eyJhbGciOiJub25lIn0.'.repeat(n / 20),
+  'tokens with base64 signatures': n => 'eyJhIjoxfQ.eyJiIjoyfQ.+a/b= '.repeat(n / 28),
+  'tokens right behind base64 signatures': n => 'eyJhIjoxfQ.eyJiIjoyfQ.a+'.repeat(n / 24),
+  'a long base64 signature': n => `eyJhIjoxfQ.eyJiIjoyfQ.${'+/='.repeat(n / 3)}`,
+  'tokens before backslash runs': n => `eyJhIjoxfQ.eyJiIjoyfQ.${'\\'.repeat(100)}`.repeat(n / 122),
   'scheme words': n => 'Bearer '.repeat(n / 7),
   'schemes before long whitespace': n => `Bearer${' '.repeat(50)}"`.repeat(n / 57),
   'a key before a long separator run': n => `client${'_'.repeat(n)}x`,
