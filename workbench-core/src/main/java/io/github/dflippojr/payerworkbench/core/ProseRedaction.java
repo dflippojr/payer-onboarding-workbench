@@ -238,13 +238,25 @@ final class ProseRedaction {
      * outermost output and a tree's are read without it, since their JWKs were read on the tree.
      */
     static boolean settled(String out, boolean jwkContext) {
+        return settled(out, jwkContext, false);
+    }
+
+    /**
+     * {@link #settled(String, boolean)} for an {@code out} whose signatures are masked only to the end of their runs,
+     * each decoding read the same way ({@code Redactor.textRulesIn}).
+     */
+    static boolean settledInRuns(String out, boolean jwkContext) {
+        return settled(out, jwkContext, true);
+    }
+
+    private static boolean settled(String out, boolean jwkContext, boolean onlyInRuns) {
         String pass = out;
         for (int level = 0; ; level++) {
             String next = JsonRedaction.unescaped(pass);
             if (next == null) {
                 return true;
             }
-            if (level + 1 > JsonRedaction.MAX_KEY_LEVELS || Redactor.meetsInDecoding(pass, next, jwkContext)) {
+            if (level + 1 > JsonRedaction.MAX_KEY_LEVELS || Redactor.meetsInDecoding(pass, next, jwkContext, onlyInRuns)) {
                 return false;
             }
             pass = next;
