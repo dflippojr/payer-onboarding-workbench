@@ -850,7 +850,10 @@ class RedactorTest {
                 "eyJhIjoxfQ.eyJiIjoyfQ.+a/b= ".repeat(n),
                 "eyJhIjoxfQ.eyJiIjoyfQ.a+".repeat(n),
                 "eyJhIjoxfQ.eyJiIjoyfQ.a+b.".repeat(n),
-                ("eyJhIjoxfQ.eyJiIjoyfQ." + "\\".repeat(64)).repeat(n / 8));
+                ("eyJhIjoxfQ.eyJiIjoyfQ." + "\\".repeat(64)).repeat(n / 8),
+                // Token starts with no dot behind them: the search for one must stop where the run does.
+                "eyJ ".repeat(16 * n),
+                "eyJhIjoxfQ.eyJiIjoyfQ." + "a+eyJ".repeat(16 * n));
         return texts;
     }
 
@@ -5431,6 +5434,78 @@ class RedactorTest {
                 "sent " + cut + "/path", "sent " + cut + "=")) {
             assertEquals(text, Redactor.redact(text));
         }
+    }
+
+    /** {@code json} by every route a document takes: as it is, held in a string, inside a log line, and as a tree. */
+    private static Map<String, String> byEveryRoute(String json) {
+        Map<String, String> out = new LinkedHashMap<>();
+        out.put("text", Redactor.redact(json));
+        out.put("in a string", Redactor.redact(nested(json)));
+        out.put("two strings deep", Redactor.redact(nested(nested(json))));
+        out.put("in a log line", Redactor.redact("payer said " + json + " today"));
+        out.put("tree", String.valueOf(Redactor.redactTree(JSON.readValue(json, Object.class))));
+        out.put("in a string of a tree", String.valueOf(Redactor.redactTree(Map.of("body", json))));
+        return out;
+    }
+
+    /**
+     * A credential whose name ends one string and whose value is the next one is masked, whatever the signature in the
+     * first string runs over: the wider mask must not take away what shows that the value is one.
+     */
+    @Test
+    void masksTheValueInTheNextStringWhateverASignatureRunsOver() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        List<String> dangling = List.of("\nCookie:", "\nAuthorization:", "\nX-Api-Key:", " \"client_secret\":");
+        List<String> kept = new ArrayList<>();
+        int judged = 0;
+        for (String symbol : BASE64_SYMBOLS) {
+            Map<String, String> starts = new LinkedHashMap<>();
+            starts.put("a symbol", token + "ab" + symbol + "cd");
+            starts.put("a form key", token + "ab" + symbol + "password=x");
+            starts.put("a key with a dash or underscore", token + "ab" + symbol + "client_secret=x");
+            starts.put("a key in its run", "GET /cb?t=" + token + "ab-secret=1");
+            for (String spelled : escapesOf(symbol)) {
+                starts.put("only a symbol, behind an escape " + spelled, spelled + token + symbol + "t");
+                starts.put("only a symbol, behind a name and an escape " + spelled, "id" + spelled + token + symbol);
+                starts.put("an escaped symbol " + spelled, token + "ab" + spelled + "cd");
+            }
+            for (Map.Entry<String, String> start : starts.entrySet()) {
+                for (String name : dangling) {
+                    String marker = "FAKE" + randomToken();
+                    String text = start.getValue() + name;
+                    for (Object tree : List.of(List.of(text, marker), Map.of("v", List.of(text, marker)), Map.of(text, marker))) {
+                        for (Map.Entry<String, String> out : byEveryRoute(JSON.writeValueAsString(tree)).entrySet()) {
+                            judged++;
+                            if (out.getValue().contains(marker)) {
+                                kept.add(start.getKey() + " " + symbol + " before" + name + " " + out.getKey());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), kept.stream().limit(20).toList(), kept.size() + " of " + judged + " cases keep the value");
+    }
+
+    /** Two names the narrower mask made one make their object unreadable, also when the wider one tells them apart. */
+    @Test
+    void masksAnObjectWhoseNamesDifferOnlyInWhatASignatureRunsOver() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        String first = "FAKEa" + randomToken();
+        String second = "FAKEb" + randomToken();
+        String json = "{\"" + token + "s-secret=1\":\"" + first + "\",\"" + token + "t=1\":\"" + second + "\"}";
+        byEveryRoute(json).forEach((route, out) -> assertFalse(out.contains(first) || out.contains(second), route));
+    }
+
+    /** A wider signature mask in one string changes nothing in the strings beside it that hold no credential. */
+    @Test
+    void keepsTheStringsBesideASignatureOverTheWholeBase64Alphabet() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        byEveryRoute("[\"" + token + "ab+cd/ef==\",\"plain words\",\"a+b/c=d\"]").forEach((route, out) -> {
+            assertTrue(out.contains(token + Redactor.MASK), route);
+            assertTrue(out.contains("plain words") && out.contains("a+b/c=d"), route);
+            assertFalse(out.contains("cd/ef"), route);
+        });
     }
 
     private static String randomToken() {
