@@ -306,12 +306,14 @@ test('invariant 3: flags a JWT signature over the whole base64 alphabet, plain a
   const missed = [];
   for (const symbol of SYMBOL_SPELLINGS) {
     for (const [place, signature] of [['start', `${symbol}FAKEsig`], ['middle', `FAKE${symbol}sig`], ['end', `FAKEsig${symbol}`], ['alone', symbol]]) {
-      for (const [before, after] of [['', ''], ['sent ', ' today'], ['', '.'], ['{"note":"', '"}']]) {
-        // Inside a JSON string an escape may decode to a backslash and the symbol, which is no escape of the symbol.
-        if (before.startsWith('{') && /^\\{3}u/.test(symbol)) continue;
-        const entries = flaggedBy(`${before}${token}${signature}${after}`);
-        if (entries.length < 3) missed.push(`${symbol} at the ${place} in ${before}...${after}: flagged by ${entries}`);
-      }
+      const text = `${token}${signature}`;
+      const placed = [text, `sent ${text} today`, `${text}.`, JSON.stringify({ note: text })];
+      // The plain symbols and the escapes JSON itself may spell them with, inside a JSON string as they are.
+      if (!symbol.startsWith('\\\\')) placed.push(`{"note":"${text}"}`);
+      placed.forEach((one, i) => {
+        const entries = flaggedBy(one);
+        if (entries.length < 3) missed.push(`${symbol} at the ${place}, text ${i}: flagged by ${entries}`);
+      });
     }
     // A second token behind the first, whose own signature is masked or missing.
     for (const between of [`${MASK}.`, `${MASK} `, ' ', '. ']) {
