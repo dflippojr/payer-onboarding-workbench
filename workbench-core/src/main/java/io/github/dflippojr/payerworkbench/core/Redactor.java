@@ -652,7 +652,10 @@ public final class Redactor {
         private final boolean toTheEnd;
         /** Whether a signature runs on past its run, in any string, decoding or claim this pass read. */
         private boolean runsOn;
-        /** Whether one that does covers a secret key in its run, whose separator the second pass would mask. */
+        /**
+         * Whether, in a text with such a signature, a token's mask covers a secret key in its run: the second pass could
+         * mask that key's separator.
+         */
         private boolean coversAKey;
 
         private Pass(boolean toTheEnd) {
@@ -666,8 +669,8 @@ public final class Redactor {
      * runs on past that does {@code second} then read what {@code first} left, never the text as it came, and mask the
      * rest. What a signature runs over may be what shows that a value elsewhere is secret: a name that ends one string
      * and whose value is the next, or a name that repeats. By then every such value is masked, so the wider mask keeps
-     * nothing that the narrower one does not. The result is {@code mask} if a signature that runs on covers a secret key
-     * in its run: the first pass left only the key's separator, and the second would take that too.
+     * nothing that the narrower one does not. The result is {@code mask} if a text with such a signature has a
+     * secret key covered by a token's mask: the first pass left only the key's separator, and the second could take that.
      *
      * <p>A call from inside a pass, such as a token's claims read as a text, is one reading in that pass.
      */
@@ -861,7 +864,7 @@ public final class Redactor {
 
     /**
      * Every text rule in order, each signature read only to the end of its {@link #TOKEN_RUN}. Notes in the pass, if there
-     * is one, whether a signature runs on past it, and whether one that does covers a secret key inside it.
+     * is one, whether a signature runs on past it, and if one does, whether a token's mask covers a secret key.
      */
     private static String rulesInRuns(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
         // Fail closed on the text as it came (#406 decisions, stage 2): a secret name whose value is not already a form
