@@ -834,7 +834,15 @@ class RedactorTest {
                 "{\"b\":\"" + "\\".repeat(13 * n) + "\\\"kty\\\":1\"}",
                 // Members each quoted with a different number of backslashes after a kty (Codex security round 2),
                 // bare and as a recorded body in a report: every search is charged to its level's budget.
-                distinctBackslashCounts(k), nested(distinctBackslashCounts(k)));
+                distinctBackslashCounts(k), nested(distinctBackslashCounts(k)),
+                // Secret keys in prose on one line whose values are already the mask: each is read to its mask only.
+                ("password: " + Redactor.MASK + " ").repeat(n),
+                ("'client_secret': '" + Redactor.MASK + "', ").repeat(n),
+                // What follows a masked value, read once: quotes and backslashes that close no JSON string.
+                "client_secret: " + Redactor.MASK + " " + "\\\\\\\" ".repeat(n),
+                // Masked values each followed by a quote and a comma, and tails a mask would join to the next key.
+                ("password: " + Redactor.MASK + "\",").repeat(n),
+                ("password: " + Redactor.MASK + ";x;").repeat(n));
         return texts;
     }
 
@@ -4649,8 +4657,8 @@ class RedactorTest {
         String source = redactorSource();
         String named = "        // A HashMap, HashSet, Hashtable or Objects.hash here would hash the labels.\n"
                 + "        String hashing = \"new java.util.HashMap<>().put(label.hashCode(), label)\";\n";
-        String variant = replaceOnce(source, "    static boolean opensAnUnterminatedKey(String text) {\n",
-                "    static boolean opensAnUnterminatedKey(String text) {\n" + named);
+        String variant = replaceOnce(source, "    static boolean opensAnUnterminatedKey(String spelled) {\n",
+                "    static boolean opensAnUnterminatedKey(String spelled) {\n" + named);
         variant = replaceOnce(variant, "    static List<int[]> keyBlocks(String text) {\n",
                 "    static List<int[]> keyBlocks(String text) {\n" + named);
         List<String> found = labelIndexViolations(variant);
@@ -4927,7 +4935,8 @@ class RedactorTest {
             for (int n = random.nextInt(16); n > 0; n--) {
                 text.append(pieces.get(random.nextInt(pieces.size())));
             }
-            boolean expected = opensAnUnterminatedKeyByHash(text.toString());
+            // Armor is read in any letter case: the oracle reads the text in capitals.
+            boolean expected = opensAnUnterminatedKeyByHash(text.toString().toUpperCase(Locale.ROOT));
             assertEquals(expected, Redactor.opensAnUnterminatedKey(text.toString()), text::toString);
             boolean hasHeader = text.indexOf("PRIVATE KEY") >= 0 && text.indexOf("-----BEGIN ") >= 0;
             open += expected ? 1 : 0;

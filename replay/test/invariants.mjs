@@ -5,9 +5,10 @@
 //   1. A secret-named member's value is exactly a form the Redactor writes: the mask, null, for an
 //      Authorization-style name a listed scheme and the mask, or a list of such strings.
 //   2. In an object with a kty member (a JWK), a private member's value is the mask or null.
-//   3. No decoded string holds a scheme credential, key armor, a JWT signature (or a JWT whose header or payload
-//      holds a secret), a form secret, a credential header line, or a quoted secret name whose value is not such a
-//      form.
+//   3. No decoded string holds a scheme credential, key armor in any letter case, a JWT signature (or a JWT whose
+//      header or payload holds a secret), a form secret (its key also spelled with percent escapes), a credential
+//      header line, a secret name used as a key in prose (YAML-style or single-quoted) whose value is not blank, the
+//      mask or prose, or a quoted secret name whose value is not such a form.
 //   4. No string holds secret vocabulary next to a spelling the Redactor does not write: a JSON-looking start that
 //      does not parse, JSON whose member names repeat, or a quote or backslash that only a decoding of the string's
 //      escapes shows.
@@ -88,6 +89,27 @@ const WS = ' \\t\\n\\x0B\\f\\r';
  * control character. Each reads there as a space does.
  */
 const KEY_SEPARATOR = String.raw`\s\p{Z}\p{Cf}\p{Cc}`;
+
+/**
+ * The {@link KEY_SEPARATOR} characters as patterns for a regex without the u flag, generated from the same Unicode
+ * categories: `all`, and `horizontal`, all but a line break. A character of the Basic Multilingual Plane is a member of a
+ * class, any other its surrogate pair.
+ */
+const SEPARATOR_UNITS = (() => {
+  const separator = new RegExp(`[${KEY_SEPARATOR}]`, 'u');
+  const lineBreak = /[\n\x0B\f\r\u0085\u2028\u2029]/;
+  const hex = unit => `\\u${unit.toString(16).padStart(4, '0')}`;
+  const units = { all: [[], []], horizontal: [[], []] };
+  for (let c = 0; c <= 0x10FFFF; c++) {
+    if (c >= 0xD800 && c <= 0xDFFF) continue;
+    const character = String.fromCodePoint(c);
+    if (!separator.test(character)) continue;
+    const spelled = c < 0x10000 ? hex(c) : character.split('').map(unit => hex(unit.charCodeAt(0))).join('');
+    for (const kind of lineBreak.test(character) ? ['all'] : ['all', 'horizontal']) units[kind][c < 0x10000 ? 0 : 1].push(spelled);
+  }
+  const pattern = ([plane, astral]) => `(?:[${plane.join('')}]|${astral.join('|')})`;
+  return { all: pattern(units.all), horizontal: pattern(units.horizontal) };
+})();
 
 /** Whitespace that ends a value, as the JVM's Character.isWhitespace reads it. */
 const VALUE_SPACE = ' \\t\\n\\x0B\\f\\r\\x1C-\\x1F\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000';
@@ -591,12 +613,13 @@ const WORD_START = String.raw`(?:\b|(?<=\\[nrtbf]))`;
 
 /**
  * A scheme (1), its separator, its token68 part (2) and the rest up to whitespace, a quote, a comma, a semicolon or
- * a backslash (3). After Bearer the space may be URL-encoded; after Token and DPoP only spaces and tabs separate. The
+ * a backslash (3). The separator is any separator class character, after Token and DPoP any but a line break, and
+ * after Bearer the space may be URL-encoded. The
  * separator and the credential's characters may be JSON escapes, read in place: a credential a serializer escaped is
  * still one, whatever the same text reads as once decoded.
  */
 const SCHEME_CREDENTIAL = new RegExp(String.raw`(?:${WORD_START}|(?<=%[0-9A-Fa-f]{2})(?=Bearer))(Bearer|Basic|Token|DPoP)`
-  + String.raw`(?:(?:[ \t]|\\+(?:t|u00(?:20|09)))+|(?<=Bearer|Basic)(?:[${WS}]|\\+(?:[nrtf]|u00(?:20|0[9A-D])))+|(?<=Bearer)(?:%20|\+))`
+  + String.raw`(?:(?:${SEPARATOR_UNITS.horizontal}|\\+(?:t|u00(?:20|09)))+|(?<=Bearer|Basic)(?:${SEPARATOR_UNITS.all}|\\+(?:[nrtf]|u00(?:20|0[9A-D])))+|(?<=Bearer)(?:%20|\+))`
   + String.raw`(?!(?:realm|error|error_description|scope)[${WS}]*=[${WS}]*[^${WS},])`
   + String.raw`((?:[A-Za-z0-9\-._~+/%]|${ESCAPED_TOKEN_CHAR})+=*)((?:[^${WS}"',;\\]|${ESCAPED_TOKEN_CHAR})*)`, 'gi');
 
@@ -633,8 +656,8 @@ const MASKED_SCHEME = new RegExp(String.raw`\b(?:Bearer|Basic|Token|DPoP)[${WS}]
 /** A run of token characters and dots, the unit a JWT is read from. */
 const TOKEN_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
 
-/** Any armor header. */
-const ARMOR = /-----BEGIN [A-Z0-9 ]*-----/;
+/** Any armor header, in any letter case. */
+const ARMOR = /-----BEGIN [A-Z0-9 ]*-----/i;
 
 /** A lower-case name as a pattern for every spelling that lower-cases to it: KELVIN SIGN lower-cases to k. */
 const lowerCasedTo = lower => lower.replaceAll('k', '[k\u212A]');
@@ -650,6 +673,153 @@ const HEADER_NAME = lowerCasedTo(SENSITIVE_HEADERS.join('|'));
  * backslash that starts a JSON escape.
  */
 const FORM_SECRET = new RegExp(String.raw`(?<![_-])(?=[_-]*?\b)(${FIELD_KEY})=((?:[^&${WS}"\\]|\\\\|\\(?![nrtbf"]))*)`, 'gi');
+
+/**
+ * A form or query key spelled with letters, _, - and percent escapes (1), and its equals sign: a key with escapes is the
+ * name they spell. It starts where no letter, digit, separator or escape stands before it, or right after a JSON escape.
+ */
+const ENCODED_FORM_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_%-])|(?<=\\[nrtbf]))((?:[A-Za-z\u212A_-]|%[0-9A-Fa-f]{2})+)=`, 'g');
+
+/** A form value from its equals sign, as FORM_SECRET reads one. */
+const FORM_VALUE = new RegExp(String.raw`(?:[^&${WS}"\\]|\\\\|\\(?![nrtbf"]))*`, 'y');
+
+/** Whether a form key spelled with percent escapes spells a secret field name, however its bytes are read as UTF-8. */
+function spellsASecretField(key) {
+  return ['bytes', 'dropped', 'lenient'].some(malformed => SECRET_FIELD_SET.has(
+    key.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => percentDecoded(run, malformed)).toLowerCase().replace(/[_-]/g, '')));
+}
+
+/** Flags each form secret whose key only its percent escapes spell, unless its value is the mask, ended. */
+function judgeEncodedFormKeys(text, scan) {
+  if (!text.includes('%')) return;
+  ENCODED_FORM_KEY.lastIndex = 0;
+  for (let m = ENCODED_FORM_KEY.exec(text); m; m = ENCODED_FORM_KEY.exec(text)) {
+    if (!m[1].includes('%') || !spellsASecretField(m[1])) {
+      // Read again from the next character, where a key after a JSON escape may start.
+      ENCODED_FORM_KEY.lastIndex = m.index + 1;
+      continue;
+    }
+    FORM_VALUE.lastIndex = m.index + m[0].length;
+    const value = FORM_VALUE.exec(text)[0];
+    if (!value.startsWith(MASK) || !endsMasked(value, MASK.length, 'end')) scan.flag('form secret', m[0] + value);
+    ENCODED_FORM_KEY.lastIndex = m.index + m[0].length + value.length;
+  }
+}
+
+/**
+ * The armor word in any letter case, whatever follows it, read with the letters the Redactor's ignore-case compare
+ * accepts: Java's regionMatches also takes U+0130 and U+0131 for I.
+ */
+const ARMOR_WORD = /-----[Bb][Ee][Gg][Ii\u0130\u0131][Nn]/;
+
+/**
+ * Each letter of a secret field name in every spelling Unicode case folding reads as it, spelled out: an ASCII letter in
+ * either case, s also as U+017F LATIN SMALL LETTER LONG S and k as KELVIN SIGN, the only other characters that fold to
+ * one. The Redactor spells the same fold for prose keys.
+ */
+const foldedLetter = letter => (letter === 's' ? '[Ss\u017F]' : letter === 'k' ? '[Kk\u212A]' : `[${letter.toUpperCase()}${letter}]`);
+
+/** FIELD_KEY with its letters folded (foldedLetter), for a pattern read without the i flag. */
+const FOLDED_FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map(foldedLetter).join('[_-]*')).join('|')})[_-]*`;
+
+/**
+ * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
+ * quote, any separator class character and the colon, then separator class characters but a carriage return or line
+ * feed. Its value follows (PROSE_VALUE). Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
+ * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter. A JSON
+ * escape letter before the key counts in either case, as under the Redactor's case-insensitive match.
+ */
+const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbfNRTBF]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
+
+/** The value of a secret key in prose: the rest of the line, to a line break or a backslash that starts an escaped one. */
+const PROSE_VALUE = new RegExp(String.raw`(?:[^\r\n\\]|\\\\|\\(?![nr]))*`, 'yu');
+
+/**
+ * Whether the value of a secret key in prose, not already masked, is one the Redactor leaves: blank or all-letter prose
+ * words. In a decoding, where the quotes of several levels meet, the value ends at the first quote or backslash, or if
+ * it opens with a quote at the next quote; quoted JSON punctuation there is the end of its strings.
+ */
+function keepsProseValue(spelled, decoded) {
+  let value = spelled;
+  if (decoded) {
+    const from = value.startsWith('"') ? 1 : 0;
+    let end = from;
+    while (end < value.length && value[end] !== '"' && (from > 0 || value[end] !== '\\')) end++;
+    value = value.slice(from, end);
+    if (from > 0 && new RegExp(`^[\\]}[{,:${WS}]*$`).test(value)) value = '';
+  }
+  return keepsWords(value.replace(/[ \t]+$/, ''));
+}
+
+/** Whether `words` is blank or prose: every word in it all letters, as PROSE_WORD reads one. */
+function keepsWords(words) {
+  return words === '' || words.split(/[ \t]+/).every(word => /^[A-Za-z]{1,15}[.)]*$/.test(word));
+}
+
+/**
+ * The mask, alone or between a pair of quotes, before the end or a terminator (a separator class character, a quote,
+ * a comma, a semicolon, a closing bracket or a backslash): a prose key's masked value. What follows it is read again.
+ */
+const QUOTED_MASK = new RegExp(String.raw`(["']?)\[REDACTED\]\1(?=$|${SEPARATOR_UNITS.all}|["',;)\]}\\])`, 'y');
+
+/** The terminators that may follow a masked value (QUOTED_MASK), and separators, in a run. */
+const MASK_TERMINATORS = new RegExp(String.raw`(?:${SEPARATOR_UNITS.all}|["',;)\]}\\])*`, 'y');
+
+/**
+ * Where what follows a masked prose value ends, read from `from` up to `limit`, the next secret key: at a line break or
+ * a backslash that starts an escaped one, as PROSE_VALUE ends, so never shorter than a value not masked; and in a
+ * decoding at the first quote or backslash, where the level above proves a string is open. In prose a quote closes no
+ * string, whatever follows it.
+ */
+function maskTailEnd(text, from, limit, decoded) {
+  let at = from;
+  while (at < limit) {
+    const c = text[at];
+    if (c === '\n' || c === '\r' || (decoded && (c === '"' || c === '\\'))) return at;
+    if (c === '\\') {
+      let run = at;
+      while (run < text.length && text[run] === '\\') run++;
+      if ((run - at) % 2 === 1 && run < text.length && (text[run] === 'n' || text[run] === 'r')) return Math.min(run - 1, limit);
+      at = Math.min(run, limit);
+      continue;
+    }
+    at++;
+  }
+  return limit;
+}
+
+/**
+ * Flags each secret key in prose whose value is not one the Redactor leaves. A value already masked is read to the end
+ * of the mask; what follows it on the line, up to the next secret key, is judged as a value is after the mask's
+ * terminators, so another key there is judged on its own. Each part of the text is read once.
+ */
+function judgeProseKeys(text, scan, decoded) {
+  PROSE_KEY.lastIndex = 0;
+  let m = PROSE_KEY.exec(text);
+  while (m) {
+    const key = m[0];
+    const at = m.index + key.length;
+    QUOTED_MASK.lastIndex = at + (decoded && text[at] === '"' ? 1 : 0);
+    if (QUOTED_MASK.test(text)) {
+      const tail = QUOTED_MASK.lastIndex;
+      PROSE_KEY.lastIndex = tail;
+      m = PROSE_KEY.exec(text);
+      const stop = maskTailEnd(text, tail, m ? m.index : text.length, decoded);
+      MASK_TERMINATORS.lastIndex = tail;
+      MASK_TERMINATORS.test(text);
+      const start = Math.min(MASK_TERMINATORS.lastIndex, stop);
+      const words = text.slice(start, stop).replace(/[ \t]+$/, '');
+      if (!keepsWords(words)) scan.flag('secret key in prose', key + text.slice(at, stop));
+      if (m) PROSE_KEY.lastIndex = m.index + m[0].length;
+      continue;
+    }
+    PROSE_VALUE.lastIndex = at;
+    const value = PROSE_VALUE.exec(text)[0];
+    if (!keepsProseValue(value, decoded)) scan.flag('secret key in prose', key + value);
+    PROSE_KEY.lastIndex = at + value.length;
+    m = PROSE_KEY.exec(text);
+  }
+}
 
 /**
  * A credential header line: its name (1) at the start of a line, and its value (2), which runs to the end of the line
@@ -793,7 +963,7 @@ function namesAKey(names, text, evenMasked) {
  * redacted text read again; in a decoding, where quotes of several levels meet, every key counts.
  */
 function holdsVocabulary(text, decoded, scan) {
-  if (text.includes('-----BEGIN') || namesAKey(SECRET_NAME, text, decoded)
+  if (ARMOR_WORD.test(text) || namesAKey(SECRET_NAME, text, decoded)
     || (text.includes('kty') && namesAKey(PRIVATE_NAME, text, decoded))) return true;
   const rules = new Scan();
   rules.segments = scan.segments;
@@ -853,7 +1023,9 @@ function judgeProse(text, scan, decoded) {
   for (const m of text.matchAll(FORM_SECRET)) {
     if (!m[2].startsWith(MASK) || !endsMasked(m[2], MASK.length, 'end')) scan.flag('form secret', m[0]);
   }
+  judgeEncodedFormKeys(text, scan);
   judgeHeaderLines(text, scan);
+  judgeProseKeys(text, scan, decoded);
   judgeMembers(text, scan, decoded, KTY_NAME.test(text));
 }
 

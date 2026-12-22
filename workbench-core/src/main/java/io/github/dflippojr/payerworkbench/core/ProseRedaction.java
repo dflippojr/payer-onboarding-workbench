@@ -202,7 +202,7 @@ final class ProseRedaction {
 
     /**
      * Whether {@code text}, or any decoding of its JSON escapes ({@link JsonRedaction#unescaped}, one level at a time),
-     * holds secret vocabulary: an armor header, a secret name whose value is not already the mask ({@link #keyName}),
+     * holds secret vocabulary: the armor word in any letter case ({@link Redactor#holdsArmorWord}), a secret name whose value is not already the mask ({@link #keyName}),
      * with a {@code kty} a JWK private member's quoted name so, or a value the text rules meet as sensitive ({@link #meetsSecret}). A text whose escapes still decode
      * after {@link JsonRedaction#MAX_KEY_LEVELS} levels counts as holding it.
      */
@@ -213,7 +213,7 @@ final class ProseRedaction {
             // As spelled, a name whose value already is the mask is the Redactor's own output read again; in a decoding,
             // where quotes of several levels meet, every name used as a key counts.
             boolean decoded = level > 0;
-            if (pass.contains("-----BEGIN") || keyName(SECRET_NAME, pass, decoded)
+            if (Redactor.holdsArmorWord(pass) || keyName(SECRET_NAME, pass, decoded)
                     || (pass.contains("kty") && keyName(PRIVATE_NAME, pass, decoded))
                     || (decoded ? Redactor.meetsInDecoding(above, pass, true) : meetsSecret(pass, true))) {
                 return true;
