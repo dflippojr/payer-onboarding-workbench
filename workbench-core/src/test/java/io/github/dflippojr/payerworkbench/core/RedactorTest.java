@@ -853,7 +853,11 @@ class RedactorTest {
                 ("eyJhIjoxfQ.eyJiIjoyfQ." + "\\".repeat(64)).repeat(n / 8),
                 // Token starts with no dot behind them: the search for one must stop where the run does.
                 "eyJ ".repeat(16 * n),
-                "eyJhIjoxfQ.eyJiIjoyfQ." + "a+eyJ".repeat(16 * n));
+                "eyJhIjoxfQ.eyJiIjoyfQ." + "a+eyJ".repeat(16 * n),
+                // Many secret keys before the first signature that runs on: the search for one it covers must stop at each
+                // key's end. Longer than the others, as that search is fast per character.
+                "password=a;".repeat(20 * n) + "eyJhIjoxfQ.eyJiIjoyfQ.a+b",
+                "secret=a ".repeat(14 * n) + "eyJhIjoxfQ.eyJiIjoyfQ.a+b");
         return texts;
     }
 
@@ -5485,6 +5489,40 @@ class RedactorTest {
             }
         }
         assertEquals(List.of(), kept.stream().limit(20).toList(), kept.size() + " of " + judged + " cases keep the value");
+    }
+
+    /**
+     * A wider mask must not run over the start of a token that only a decoding shows: with its header gone, nothing would
+     * tell that what stands behind its last dot is a signature. In front of it stands a signature, a mask, or a token that
+     * is masked whole and has no signature.
+     */
+    @Test
+    void masksTheSignatureOfATokenWhoseStartAWiderMaskRunsOver() {
+        String token = unsigned("{\"sub\":\"synthetic\"}");
+        String masked = b64url("{\"alg\":\"none\"}") + "." + b64url("{\"password\":\"x\"}");
+        List<String> kept = new ArrayList<>();
+        int judged = 0;
+        for (String symbol : BASE64_SYMBOLS) {
+            for (String between : escapesOf(symbol)) {
+                for (String before : List.of(token + "ab", token + "ab+cd", token + Redactor.MASK, Redactor.MASK, masked)) {
+                    for (String start : BASE64_SYMBOLS) {
+                        String marker = "FAKE" + randomToken();
+                        String text = before + between + token + start + marker;
+                        Map<String, String> outs = new LinkedHashMap<>(byEveryRoute(JSON.writeValueAsString(Map.of("note", text))));
+                        outs.put("plain text", Redactor.redact(text));
+                        outs.put("in a sentence", Redactor.redact("sent " + text + " today"));
+                        for (Map.Entry<String, String> out : outs.entrySet()) {
+                            judged++;
+                            if (out.getValue().contains(marker)) {
+                                kept.add("behind " + before.length() + " characters and " + between + ", a signature that starts with " + start
+                                        + ", " + out.getKey());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), kept.stream().limit(20).toList(), kept.size() + " of " + judged + " cases keep the signature");
     }
 
     /** Two names the narrower mask made one make their object unreadable, also when the wider one tells them apart. */
