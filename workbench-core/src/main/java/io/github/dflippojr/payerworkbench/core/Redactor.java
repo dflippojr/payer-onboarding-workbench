@@ -17,6 +17,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -215,6 +217,9 @@ public final class Redactor {
 
     /** The claim checks of the outermost call on this thread ({@link TokenChecks}), or null outside one. */
     private static final ThreadLocal<TokenChecks> TOKEN_CHECKS = new ThreadLocal<>();
+
+    /** The pass this thread is in ({@link #inPasses}), or null outside one. */
+    private static final ThreadLocal<Pass> PASS = new ThreadLocal<>();
 
     /**
      * JSON field names whose values are always masked, lower case without {@code _} and {@code -}
@@ -634,10 +639,60 @@ public final class Redactor {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        return withTokenChecks(text.length(), () -> redactWhole(text));
+        return inPasses(() -> withTokenChecks(text.length(), () -> redactWhole(text)),
+                out -> withTokenChecks(out.length(), () -> redactWhole(out)), () -> maskedWhole(text));
     }
 
-    /** {@link #redact(String)} of a non-empty text, inside the claim checks of the outermost call. */
+    /**
+     * One reading of a whole text or tree ({@link #inPasses}). It is apart from {@link TokenChecks}, whose budget and memo
+     * each pass, and each string of a tree, has its own of.
+     */
+    private static final class Pass {
+        /** Whether each signature is masked to its end, past its {@link #TOKEN_RUN}: the second pass. */
+        private final boolean toTheEnd;
+        /** Whether a signature runs on past its run, in any string, decoding or claim this pass read. */
+        private boolean runsOn;
+        /** Whether one that does covers a secret key in its run, whose separator the second pass would mask. */
+        private boolean coversAKey;
+
+        private Pass(boolean toTheEnd) {
+            this.toTheEnd = toTheEnd;
+        }
+    }
+
+    /**
+     * Redacts a whole text or tree with each JWT signature masked to its end. {@code first} runs every rule and every
+     * check over the whole of it with each signature read only to the end of its {@link #TOKEN_RUN}. Only if a signature
+     * runs on past that does {@code second} then read what {@code first} left, never the text as it came, and mask the
+     * rest. What a signature runs over may be what shows that a value elsewhere is secret: a name that ends one string
+     * and whose value is the next, or a name that repeats. By then every such value is masked, so the wider mask keeps
+     * nothing that the narrower one does not. The result is {@code mask} if a signature that runs on covers a secret key
+     * in its run: the first pass left only the key's separator, and the second would take that too.
+     *
+     * <p>A call from inside a pass, such as a token's claims read as a text, is one reading in that pass.
+     */
+    static <T> T inPasses(Supplier<T> first, UnaryOperator<T> second, Supplier<T> mask) {
+        if (PASS.get() != null) {
+            return first.get();
+        }
+        try {
+            Pass inRuns = new Pass(false);
+            PASS.set(inRuns);
+            T out = first.get();
+            if (!inRuns.runsOn) {
+                return out;
+            }
+            if (inRuns.coversAKey) {
+                return mask.get();
+            }
+            PASS.set(new Pass(true));
+            return second.apply(out);
+        } finally {
+            PASS.remove();
+        }
+    }
+
+    /** {@link #redact(String)} of a non-empty text in one pass, inside the claim checks of the outermost call. */
     private static String redactWhole(String text) {
         try {
             if (JsonRedaction.hidesAKey(text, 0)) {
@@ -703,20 +758,13 @@ public final class Redactor {
      */
     static final class Above {
         private final String text;
-        /** Whether a signature is read only to the end of its run ({@link #textRulesIn}). */
-        private final boolean onlyInRuns;
         private int[] sources;
         private List<int[]> values;
         /** How many spans {@link #inOneValue} has compared against, for the bound the tests hold it to. */
         int comparisons;
 
         Above(String text) {
-            this(text, false);
-        }
-
-        private Above(String text, boolean onlyInRuns) {
             this.text = text;
-            this.onlyInRuns = onlyInRuns;
         }
 
         /**
@@ -780,15 +828,7 @@ public final class Redactor {
      * the JSON escapes in {@code above} ({@link JsonRedaction#unescaped(String)}).
      */
     static boolean meetsInDecoding(String above, String decoding, boolean jwkContext) {
-        return meetsInDecoding(above, decoding, jwkContext, false);
-    }
-
-    /**
-     * {@link #meetsInDecoding(String, String, boolean)}, with {@code onlyInRuns} reading each token's signature only to
-     * the end of its run ({@link #textRulesIn}).
-     */
-    static boolean meetsInDecoding(String above, String decoding, boolean jwkContext, boolean onlyInRuns) {
-        Above level = new Above(above, onlyInRuns);
+        Above level = new Above(above);
         return meets(decoding.length(), () -> textRules(decoding, null, jwkContext, level));
     }
 
@@ -800,36 +840,30 @@ public final class Redactor {
     }
 
     /**
-     * The text rules, each signature masked to its end. First every rule runs with each signature read only to the end of
-     * its {@link #TOKEN_RUN} ({@link #rulesInRuns}). If one runs on past it, the rest is masked in what those rules left
-     * ({@link #signaturesThatRunOn}): it may run over the start of a token or key right behind it, whose signature or
-     * value is masked by then, so the wider mask never keeps what the narrower one did not. Two cases make the text the
-     * mask (fail closed), as what shows them would be gone with the rest of the signature: a token or key that only a
-     * decoding shows, and a secret key it runs over, in the text as it came or as those rules left it, by which a level
-     * above, or the replay check, tells what stands behind the key's value.
-     * The rules then read the result once more, as a key may start right behind the wider mask.
+     * The text rules, in the pass this call is part of ({@link #inPasses}). In the first, or outside one, each signature
+     * is masked to the end of its {@link #TOKEN_RUN} ({@link #rulesInRuns}). In the second, {@code given} is what the
+     * first left, or a decoding of it: the rest of each signature is masked first ({@link #signaturesThatRunOn}), and the
+     * rules read what that leaves, as a key may start right behind the wider mask. If that mask would cover a secret key,
+     * the text is the mask (fail closed), as the replay check tells by the key what stands behind its value.
      */
     private static String textRulesIn(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
-        boolean[] runsOn = {false};
-        String out = rulesInRuns(given, reads, jwkContext, above, runsOn);
-        if (!runsOn[0] || (above != null && above.onlyInRuns)) {
-            return out;
+        Pass pass = PASS.get();
+        if (pass == null || !pass.toTheEnd) {
+            return rulesInRuns(given, reads, jwkContext, above);
         }
-        if (above == null && out.indexOf('\\') >= 0 && !ProseRedaction.settledInRuns(out, jwkContext)) {
-            return maskedWhole(given);
+        List<Mask> signatures = signaturesThatRunOn(given);
+        if (signatures.isEmpty()) {
+            return rulesInRuns(given, reads, jwkContext, above);
         }
-        List<Mask> signatures = signaturesThatRunOn(out);
-        if (holdsAKey(out, signatures) || holdsAKey(given, readTokens(given).masks())) {
-            return maskedWhole(given);
-        }
-        return rulesInRuns(applyMasks(out, signatures), null, jwkContext, above, runsOn);
+        return holdsAKey(given, signatures) ? maskedWhole(given)
+                : rulesInRuns(applyMasks(given, signatures), reads, jwkContext, above);
     }
 
     /**
-     * Every text rule in order, each signature read only to the end of its {@link #TOKEN_RUN}. Sets {@code runsOn[0]} if
-     * one runs on past it.
+     * Every text rule in order, each signature read only to the end of its {@link #TOKEN_RUN}. Notes in the pass, if there
+     * is one, whether a signature runs on past it, and whether one that does covers a secret key inside it.
      */
-    private static String rulesInRuns(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above, boolean[] runsOn) {
+    private static String rulesInRuns(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
         // Fail closed on the text as it came (#406 decisions, stage 2): a secret name whose value is not already a form
         // the rules write, at a strict value end, masks from its colon to the end before any rule rewrites that value.
         // Judged after a rewrite, an early-closing value the field rules had just masked would pass, and the bytes after
@@ -853,7 +887,11 @@ public final class Redactor {
         }
         out = maskSchemeCredentials(out);
         Tokens tokens = readTokens(out);
-        runsOn[0] |= !tokens.masks().equals(tokens.inRuns());
+        Pass pass = PASS.get();
+        if (pass != null && !tokens.masks().equals(tokens.inRuns())) {
+            pass.runsOn = true;
+            pass.coversAKey |= holdsAKey(out, tokens.inRuns());
+        }
         out = applyMasks(out, tokens.inRuns());
         // A JWK's private members in a fragment no object bounds (#377 stage 2): the text rules see no JSON value, so
         // any kty name in the text makes every private member name a secret one.
@@ -1168,9 +1206,9 @@ public final class Redactor {
     }
 
     /**
-     * The masks of each whole signature in {@code text}, what {@link #rulesInRuns} left of a text that holds one that
-     * runs on past its run ({@link #SIGNATURE_TAIL}). Where a token was masked whole nothing tells its mask from another,
-     * so what reads as the rest of a signature right behind any mask is masked with it (fail closed).
+     * The masks of what a signature runs over past its run ({@link #SIGNATURE_TAIL}) in {@code text}, what the first pass
+     * left. Where a token was masked whole nothing tells its mask from another, so what reads as the rest of a signature
+     * right behind any mask is masked with it (fail closed).
      */
     private static List<Mask> signaturesThatRunOn(String text) {
         List<Mask> masks = readTokens(text).masks();
@@ -1217,10 +1255,11 @@ public final class Redactor {
      * inside the run, if any, to {@code tokens}.
      */
     private static int readToken(String text, int from, int end, Tokens tokens) {
-        int first = text.indexOf('.', from);
-        first = first < 0 || first >= end ? end : first;
-        int second = first == end ? end : text.indexOf('.', first + 1);
-        second = second < 0 || second >= end ? end : second;
+        // Each search stops at the run's end: past it, every token start with no dot would read the rest of the text.
+        int first = text.indexOf('.', from, end);
+        first = first < 0 ? end : first;
+        int second = first == end ? end : text.indexOf('.', first + 1, end);
+        second = second < 0 ? end : second;
         if (secretBearing(text.substring(from, first)) || (first < end && secretBearing(text.substring(first + 1, second)))) {
             tokens.masks().add(new Mask(from, second == end ? end : endOfSignature(text, end), MASK));
             tokens.inRuns().add(new Mask(from, end, MASK));
@@ -1276,7 +1315,7 @@ public final class Redactor {
      * Runs {@code rules} inside the claim checks of the outermost call, opening them, sized by {@code length}, if this is
      * the outermost call.
      */
-    static <T> T withTokenChecks(int length, java.util.function.Supplier<T> rules) {
+    static <T> T withTokenChecks(int length, Supplier<T> rules) {
         if (TOKEN_CHECKS.get() != null) {
             return rules.get();
         }

@@ -464,14 +464,25 @@ final class JsonRedaction {
         if (reader.opensAKey) {
             throw new UnterminatedKey();
         }
+        // The caller's tree is read before the passes, so a call its own code makes to the Redactor is never part of one.
+        return plain(Redactor.inPasses(() -> redactSettled(root), JsonRedaction::redactSettled, () -> {
+            throw new Unreadable();
+        }));
+    }
+
+    /**
+     * {@code root}, a tree, redacted in one pass.
+     *
+     * @throws Unreadable if a decoding of the output holds what the text rules mask, as for a text ({@link Redactor#redact})
+     */
+    private static Node redactSettled(Node root) {
         Node redacted = redact(root, 0);
         StringBuilder written = new StringBuilder();
         write(redacted, written);
         if (!ProseRedaction.settled(written.toString(), false)) {
-            // As for a text (Redactor#redact): a decoding of the output holds what the text rules mask.
             throw new Unreadable();
         }
-        return plain(redacted);
+        return redacted;
     }
 
     /**

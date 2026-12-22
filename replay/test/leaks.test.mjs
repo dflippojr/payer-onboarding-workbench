@@ -307,7 +307,7 @@ test('invariant 3: flags a JWT signature over the whole base64 alphabet, plain a
   for (const symbol of SYMBOL_SPELLINGS) {
     for (const [place, signature] of [['start', `${symbol}FAKEsig`], ['middle', `FAKE${symbol}sig`], ['end', `FAKEsig${symbol}`], ['alone', symbol]]) {
       for (const [before, after] of [['', ''], ['sent ', ' today'], ['', '.'], ['{"note":"', '"}']]) {
-        // In the JSON string, three backslashes before a u escape spell a backslash and the symbol, which is no escape of it.
+        // Inside a JSON string an escape may decode to a backslash and the symbol, which is no escape of the symbol.
         if (before.startsWith('{') && /^\\{3}u/.test(symbol)) continue;
         const entries = flaggedBy(`${before}${token}${signature}${after}`);
         if (entries.length < 3) missed.push(`${symbol} at the ${place} in ${before}...${after}: flagged by ${entries}`);
