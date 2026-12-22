@@ -31,8 +31,8 @@ import java.util.stream.Collectors;
  * <p>Covers {@code Bearer}, {@code Basic}, {@code Token} and {@code DPoP} credentials (a
  * {@code Bearer} one also URL-encoded, {@code Bearer%20} or {@code Bearer+}; the scheme's separator may be any
  * separator class character, such as a no-break space, read as a space, and after {@code Token} or {@code DPoP} any but
- * a line break), JWT signatures, over the whole base64 and base64url alphabet
- * unless only a decoding of the text's escapes shows where the token starts, in which case the end of its signature may stay
+ * a line break), JWT signatures, over the whole base64 and base64url alphabet (the end of one may stay where the text
+ * spells part of the token in escapes)
  * (the header and payload stay readable because their claims are useful for diagnosis, unless the rules meet a
  * sensitive value in a decoded claim ({@link #secretBearing}), when the token is masked whole), PEM
  * blocks and PGP private key blocks (whole, their armor header and footer too, in any letter case), the private members of a JWK ({@link #JWK_PRIVATE_MEMBERS}
@@ -671,8 +671,8 @@ public final class Redactor {
     }
 
     /**
-     * Redacts a whole text or tree, and masks to its end the signature of each JWT that the text as written, and not only
-     * a decoding of its escapes, shows. {@code first} runs every rule and every
+     * Redacts a whole text or tree, and masks each JWT signature past its run, as far as {@link #SIGNATURE_TAIL} reads
+     * it. {@code first} runs every rule and every
      * check over the whole of it with each signature read only to the end of its {@link #TOKEN_RUN}. Only if a signature
      * runs on past that does {@code second} then read what {@code first} left, never the text as it came, and mask the
      * rest. What a signature runs over may be what shows that a value elsewhere is secret: a name that ends one string
