@@ -461,6 +461,41 @@ class MaskedTextTest {
         }
     }
 
+    /** The rules a run asks about the original of an answer that was masked whole. */
+    @Nested
+    class OriginalAnswers {
+
+        private static List<String> brokenBy(String answer) {
+            return HookAnswerRules.brokenBy(Support.parseJson(answer).orElseThrow());
+        }
+
+        @Test
+        void aValidAnswerBreaksNoRule() {
+            assertEquals(List.of(), brokenBy("{\"cards\":[]}"));
+            assertEquals(List.of(), brokenBy(covered(COVERAGE)));
+            assertEquals("1 response(s), 2 card(s) checked", assertOnly(evaluate(new ResponseSchemaCheck(), call(200,
+                    "{\"cards\":[" + CARD + "," + CARD + "]}")), Severity.PASS).evidence());
+        }
+
+        @Test
+        void anAnswerThatACheckWouldOnlyWarnAboutBreaksNoRule() {
+            String legacyName = covered(COVERAGE).replace("coverage-assertion-id", "identifier");
+            assertOnly(evaluate(new CoverageInformationCheck(), call(200, legacyName)), Severity.WARN);
+            assertEquals(List.of(), brokenBy(legacyName));
+            assertEquals(List.of(), brokenBy("{\"cards\":[" + CARD.replace("\"s\"", "\"" + "x".repeat(141) + "\"") + "]}"));
+        }
+
+        @Test
+        void eachBrokenRuleIsNamedByItsCheckOnly() {
+            assertEquals(List.of("response.schema"), brokenBy("{}"));
+            assertEquals(List.of("response.coverage-information"), brokenBy(covered("Patient/1")));
+            assertEquals(List.of("response.coverage-location"),
+                    brokenBy(covered(COVERAGE).replace("ServiceRequest", "Patient")));
+        }
+
+        private static final String CARD = "{\"summary\":\"s\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}";
+    }
+
     @Nested
     class TransportErrors {
 
