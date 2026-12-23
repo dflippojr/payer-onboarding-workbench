@@ -851,6 +851,8 @@ class RedactorTest {
                 ("(\\u0070assword: see {\"a\":1}\n").repeat(n),
                 ("(\\u0070assword: see " + "\\".repeat(64) + "\n").repeat(n / 4),
                 "password: see" + " ".repeat(16 * n) + "the docs",
+                // Keys that end their strings: what stands beside each is read, to proseValueEnd, in a decoding of the output.
+                "[\"a\\nb\"" + ",\"password:\"".repeat(n) + "," + " ".repeat(8 * n) + "[]]",
                 // Signatures over the whole base64 alphabet: one long one, plain and escaped, many short ones, each
                 // right behind the one before, and a long run of backslashes that spells no signature character.
                 "eyJhIjoxfQ.eyJiIjoyfQ." + "+/=".repeat(3 * n),

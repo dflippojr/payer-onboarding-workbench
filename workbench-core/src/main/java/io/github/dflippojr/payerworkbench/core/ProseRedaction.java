@@ -238,8 +238,8 @@ final class ProseRedaction {
      * {@link JsonRedaction#MAX_KEY_LEVELS} levels is not settled. {@code jwkContext}: whether a {@code kty} name in a
      * decoding makes every JWK private member name in it a secret one, as it does for the text rules' own text; the
      * outermost output and a tree's are read without it, since their JWKs were read on the tree. {@code proseKeys}: how the
-     * secret keys in prose are judged ({@link Redactor.ProseKeys}); in the outermost output and a tree's they were judged
-     * where they stand, with the values held out.
+     * secret keys in prose are judged ({@link Redactor.ProseKeys}); in the outermost output and a tree's one that has a
+     * value was judged where it stands, with the values held out, and one that ends its string is judged here.
      */
     static boolean settled(String out, boolean jwkContext, Redactor.ProseKeys proseKeys) {
         String pass = out;

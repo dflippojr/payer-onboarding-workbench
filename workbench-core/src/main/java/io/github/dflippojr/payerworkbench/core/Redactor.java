@@ -491,6 +491,9 @@ public final class Redactor {
     /** A run of spaces and tabs, where the words of a value in prose split. */
     private static final Pattern SPACES = Pattern.compile("[ \\t]++");
 
+    /** What stands between the strings of JSON: brackets, commas, colons and whitespace. */
+    private static final Pattern JSON_PUNCTUATION = Pattern.compile("[\\]}\\[{,:\\s]*+");
+
     /**
      * The mask, alone or between a pair of quotes, before the end or a terminator (any of {@link #SEPARATOR_CHARACTERS},
      * a quote, a comma, a semicolon, a closing bracket or a backslash): a prose key's value that is already masked. Only
@@ -701,7 +704,7 @@ public final class Redactor {
             String out = redactAt(text, 0);
             // Settled (#377 stage 2): no decoding of the output's escapes may hold anything the text rules mask. Each
             // level reads its own strings; this reads them across their quotes, as the text rules once read every text.
-            return ProseRedaction.settled(out, false, ProseKeys.JUDGED) ? out : maskedWhole(text);
+            return ProseRedaction.settled(out, false, ProseKeys.STRING_ENDS) ? out : maskedWhole(text);
         } catch (RuntimeException | StackOverflowError failed) {
             // Fail closed (#377): nothing of a text the structural path could not finish is kept.
             return maskedWhole(text);
@@ -760,7 +763,7 @@ public final class Redactor {
 
     /**
      * How a reading of a text judges the secret keys in its prose ({@link #PROSE_KEY}). Each such key is judged by the
-     * reading that owns it: that of the text it is prose of, as spelled and at every decoding of its escapes, where each
+     * reading that owns its value: that of the text it is prose of, as spelled and at every decoding of its escapes, where each
      * JSON value judged on the tree is held out. The span held out is carried into every decoding as its placeholder,
      * which holds no escape, so no decoding moves it, reads into it or has to find it again; a value that was not held
      * out, for whatever reason, is still prose there, and its keys are judged with it.
@@ -774,10 +777,12 @@ public final class Redactor {
          */
         READ_TO_CUT,
         /**
-         * Not judged again: the text is an output with its JSON values in it. Its prose was judged with them held out, and
-         * each string in them on its own; read across a string's quotes, a line has no end that is the string's.
+         * Judged only for a key with no value in its own string: the text is an output with its JSON values in it, and a key
+         * that has a value was judged where it stands, in the prose around the values or in its own string. One that ends
+         * its string, with nothing but blank after its colon, has none there, so what stands beside the string is judged
+         * instead ({@link #judgeKeysThatEndAString}).
          */
-        JUDGED
+        STRING_ENDS
     }
 
     /**
@@ -998,7 +1003,10 @@ public final class Redactor {
     /** {@link #maskProseKeys(String)} of {@code text} as {@code proseKeys} says. */
     private static String maskProseKeys(String text, ProseKeys proseKeys) {
         return switch (proseKeys) {
-            case JUDGED -> text;
+            case STRING_ENDS -> {
+                judgeKeysThatEndAString(text);
+                yield text;
+            }
             case READ -> maskProseKeys(text);
             case READ_TO_CUT -> {
                 // The result always ends with a mask, the cut's own or that of a value that ran into it: the structural
@@ -1060,6 +1068,30 @@ public final class Redactor {
             copied = masked;
         }
         return out == null ? text : out.append(text, copied, text.length()).toString();
+    }
+
+    /**
+     * Reports ({@link #met}) each secret key in prose that ends its string in {@code text}, a decoding of an output with its
+     * JSON values in it, and beside whose string something other than JSON's own punctuation, prose or a mask stands: a
+     * number, {@code true}, or text behind the JSON value. This says nothing about where a value ends: the key has none in
+     * its own string, so no quote ends one. A quote right behind the key and its blanks is the end of the key's string, as a
+     * value that opens with a quote was masked where it stands unless it is the quoted mask. It reads what stands beside
+     * that string, to {@link #proseValueEnd}.
+     */
+    private static void judgeKeysThatEndAString(String text) {
+        Matcher key = PROSE_KEY.matcher(text);
+        while (key.find()) {
+            int end = key.end();
+            if (end == text.length() || text.charAt(end) != '"' || text.startsWith(MASK, end + 1)) {
+                continue;
+            }
+            int next = text.indexOf('"', end + 1);
+            String beside = text.substring(end + 1, proseValueEnd(text, end + 1, next < 0 ? text.length() : next));
+            if (!JSON_PUNCTUATION.matcher(beside).matches() && !keepsWords(withoutTrailingSpaces(beside))) {
+                met();
+                return;
+            }
+        }
     }
 
     /**
