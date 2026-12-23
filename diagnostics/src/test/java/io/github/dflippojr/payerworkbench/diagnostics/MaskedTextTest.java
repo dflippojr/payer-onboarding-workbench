@@ -281,12 +281,21 @@ class MaskedTextTest {
             assertEquals("Payer does not report its CRD IG version", f.title());
         }
 
+        /** Discovery is read first, so a match found after it is no proof; a mismatch is evidence of its own. */
         @Test
-        void anIgVersionFoundInAnotherAnswerIsStillReported() {
+        void anIgVersionFoundInAnotherAnswerIsNoPassWhenDiscoveryWasMasked() {
+            Finding match = assertOnlyNotJudged(igVersion(MASK, "2.0.1"));
+            assertTrue(match.evidence().contains("payer: 2.0.1"), match::evidence);
+            assertOnly(igVersion(MASK, "2.1.0"), Severity.WARN);
+            assertOnly(igVersion(MASK, "1.0.0"), Severity.FAIL);
+            assertOnly(igVersion("{\"services\":[]}", "2.0.1"), Severity.PASS);
+        }
+
+        private static List<Finding> igVersion(String discovery, String inHookAnswer) {
             var run = healthy().hookBody("{\"cards\":[],\"note\":"
-                    + "\"http://hl7.org/fhir/us/davinci-crd/StructureDefinition/profile-x|2.0.1\"}");
-            run.discovery = discovery(200, MASK);
-            assertOnly(new IgVersionCheck().evaluate(run.build()), Severity.PASS);
+                    + "\"http://hl7.org/fhir/us/davinci-crd/StructureDefinition/profile-x|" + inHookAnswer + "\"}");
+            run.discovery = discovery(200, discovery);
+            return new IgVersionCheck().evaluate(run.build());
         }
 
         @Test
@@ -388,6 +397,17 @@ class MaskedTextTest {
                 assertEquals(Severity.FAIL, both.get(0).severity());
                 assertNotJudged(both.get(1));
             }
+        }
+
+        @Test
+        void anExtensionThatWasNotJudgedIsNotCalledConformantBesideAnotherProblem() {
+            String bad = covered(COVERAGE).replace("\"valueCode\":\"covered\"", "\"valueCode\":\"x\"");
+            List<Finding> both = evaluate(new CoverageInformationCheck(), call(200, covered("x/" + MASK)),
+                    call(200, bad));
+            assertEquals(2, both.size(), both::toString);
+            assertEquals(Severity.FAIL, both.get(0).severity());
+            assertFalse(both.get(0).evidence().contains("conformant"), both.get(0)::evidence);
+            assertNotJudged(both.get(1));
         }
     }
 
