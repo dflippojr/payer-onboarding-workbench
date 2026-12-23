@@ -479,7 +479,7 @@ final class JsonRedaction {
         Node redacted = redact(root, 0);
         StringBuilder written = new StringBuilder();
         write(redacted, written);
-        if (!ProseRedaction.settled(written.toString(), false)) {
+        if (!ProseRedaction.settled(written.toString(), false, Redactor.ProseKeys.JUDGED)) {
             throw new Unreadable();
         }
         return redacted;

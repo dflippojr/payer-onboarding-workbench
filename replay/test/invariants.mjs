@@ -731,34 +731,17 @@ const FOLDED_FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map
 /**
  * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
  * quote, any separator class character and the colon, then separator class characters but a carriage return or line
- * feed. Its value follows (PROSE_VALUE). Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
+ * feed. Its value follows, to proseValueEnd. Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
  * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter. A JSON
  * escape letter before the key counts in either case, as under the Redactor's case-insensitive match.
  */
 const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbfNRTBF]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
 
-/** The value of a secret key in prose: the rest of the line, to a line break or a backslash that starts an escaped one. */
-const PROSE_VALUE = new RegExp(String.raw`(?:[^\r\n\\]|\\\\|\\(?![nr]))*`, 'yu');
-
-/**
- * Whether the value of a secret key in prose, not already masked, is one the Redactor leaves: blank or all-letter prose
- * words. In a decoding, where the quotes of several levels meet, the value ends at the first quote or backslash, or if
- * it opens with a quote at the next quote; quoted JSON punctuation there is the end of its strings.
- */
-function keepsProseValue(spelled, decoded) {
-  let value = spelled;
-  if (decoded) {
-    const from = value.startsWith('"') ? 1 : 0;
-    let end = from;
-    while (end < value.length && value[end] !== '"' && (from > 0 || value[end] !== '\\')) end++;
-    value = value.slice(from, end);
-    if (from > 0 && new RegExp(`^[\\]}[{,:${WS}]*$`).test(value)) value = '';
-  }
-  return keepsWords(value.replace(/[ \t]+$/, ''));
-}
-
-/** Whether `words` is blank or prose: every word in it all letters, as PROSE_WORD reads one. */
-function keepsWords(words) {
+/** Whether `spelled`, without the spaces and tabs that end it, is blank or prose: every word all letters, as PROSE_WORD reads one. */
+function keepsWords(spelled) {
+  let end = spelled.length;
+  while (end > 0 && (spelled[end - 1] === ' ' || spelled[end - 1] === '\t')) end--;
+  const words = spelled.slice(0, end);
   return words === '' || words.split(/[ \t]+/).every(word => /^[A-Za-z]{1,15}[.)]*$/.test(word));
 }
 
@@ -772,16 +755,19 @@ const QUOTED_MASK = new RegExp(String.raw`(["']?)\[REDACTED\]\1(?=$|${SEPARATOR_
 const MASK_TERMINATORS = new RegExp(String.raw`(?:${SEPARATOR_UNITS.all}|["',;)\]}\\])*`, 'y');
 
 /**
- * Where what follows a masked prose value ends, read from `from` up to `limit`, the next secret key: at a line break or
- * a backslash that starts an escaped one, as PROSE_VALUE ends, so never shorter than a value not masked; and in a
- * decoding at the first quote or backslash, where the level above proves a string is open. In prose a quote closes no
- * string, whatever follows it.
+ * Where a prose key's value ends, and where what follows its mask ends if it is already masked: the one definition of both
+ * in the check, for every reading of a prose key (a text as spelled, each decoding of its escapes, and the text from a
+ * JSON-looking start that does not parse), and the same as the Redactor's proseValueEnd. Read from `from`, the start of
+ * the value or the end of its mask, up to `limit`, the end of the text or the next secret key, it ends at a line break or
+ * at a backslash that starts an escaped one (the last of an odd run of them). A quote ends nothing, in any reading: in
+ * prose it closes no string, and a string of JSON that was read is judged on its own. The span of such a value is carried
+ * into every decoding of the text around it as HOLE, which no decoding moves or reads into.
  */
-function maskTailEnd(text, from, limit, decoded) {
+function proseValueEnd(text, from, limit) {
   let at = from;
   while (at < limit) {
     const c = text[at];
-    if (c === '\n' || c === '\r' || (decoded && (c === '"' || c === '\\'))) return at;
+    if (c === '\n' || c === '\r') return at;
     if (c === '\\') {
       let run = at;
       while (run < text.length && text[run] === '\\') run++;
@@ -795,34 +781,32 @@ function maskTailEnd(text, from, limit, decoded) {
 }
 
 /**
- * Flags each secret key in prose whose value is not one the Redactor leaves. A value already masked is read to the end
- * of the mask; what follows it on the line, up to the next secret key, is judged as a value is after the mask's
- * terminators, so another key there is judged on its own. Each part of the text is read once.
+ * Flags each secret key in prose whose value, to proseValueEnd, is not one the Redactor leaves. A value already masked is
+ * read to the end of the mask; what follows it, to proseValueEnd or the next secret key, is judged as a value is after the
+ * mask's terminators, so another key there is judged on its own. Each part of the text is read once.
  */
-function judgeProseKeys(text, scan, decoded) {
+function judgeProseKeys(text, scan) {
   PROSE_KEY.lastIndex = 0;
   let m = PROSE_KEY.exec(text);
   while (m) {
     const key = m[0];
     const at = m.index + key.length;
-    QUOTED_MASK.lastIndex = at + (decoded && text[at] === '"' ? 1 : 0);
+    QUOTED_MASK.lastIndex = at;
     if (QUOTED_MASK.test(text)) {
       const tail = QUOTED_MASK.lastIndex;
       PROSE_KEY.lastIndex = tail;
       m = PROSE_KEY.exec(text);
-      const stop = maskTailEnd(text, tail, m ? m.index : text.length, decoded);
+      const stop = proseValueEnd(text, tail, m ? m.index : text.length);
       MASK_TERMINATORS.lastIndex = tail;
       MASK_TERMINATORS.test(text);
       const start = Math.min(MASK_TERMINATORS.lastIndex, stop);
-      const words = text.slice(start, stop).replace(/[ \t]+$/, '');
-      if (!keepsWords(words)) scan.flag('secret key in prose', key + text.slice(at, stop));
+      if (!keepsWords(text.slice(start, stop))) scan.flag('secret key in prose', key + text.slice(at, stop));
       if (m) PROSE_KEY.lastIndex = m.index + m[0].length;
       continue;
     }
-    PROSE_VALUE.lastIndex = at;
-    const value = PROSE_VALUE.exec(text)[0];
-    if (!keepsProseValue(value, decoded)) scan.flag('secret key in prose', key + value);
-    PROSE_KEY.lastIndex = at + value.length;
+    const end = proseValueEnd(text, at, text.length);
+    if (!keepsWords(text.slice(at, end))) scan.flag('secret key in prose', key + text.slice(at, end));
+    PROSE_KEY.lastIndex = end;
     m = PROSE_KEY.exec(text);
   }
 }
@@ -1031,7 +1015,7 @@ function judgeProse(text, scan, decoded) {
   }
   judgeEncodedFormKeys(text, scan);
   judgeHeaderLines(text, scan);
-  judgeProseKeys(text, scan, decoded);
+  judgeProseKeys(text, scan);
   judgeMembers(text, scan, decoded, KTY_NAME.test(text));
 }
 
