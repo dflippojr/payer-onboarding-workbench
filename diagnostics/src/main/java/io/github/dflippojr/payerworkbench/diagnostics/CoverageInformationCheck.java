@@ -100,7 +100,7 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
         String type = null;
         int end = 0;
         for (Matcher m = SEGMENT.matcher(reference); m.find(); ) {
-            if (FhirResourceTypes.R4.contains(m.group(1))) {
+            if (FhirResourceTypes.isR4(m.group(1))) {
                 type = m.group(1);
                 end = m.end();
             }

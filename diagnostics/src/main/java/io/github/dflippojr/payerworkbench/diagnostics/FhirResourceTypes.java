@@ -5,7 +5,7 @@ import java.util.Set;
 /** The names of the FHIR R4 (4.0.1) resource types, to tell a type in a reference from any other path segment. */
 final class FhirResourceTypes {
 
-    static final Set<String> R4 = Set.of(("""
+    private static final Set<String> R4 = Set.of(("""
             Account ActivityDefinition AdverseEvent AllergyIntolerance Appointment AppointmentResponse
             AuditEvent Basic Binary BiologicallyDerivedProduct BodyStructure Bundle CapabilityStatement
             CarePlan CareTeam CatalogEntry ChargeItem ChargeItemDefinition Claim ClaimResponse
@@ -35,5 +35,10 @@ final class FhirResourceTypes {
             """).strip().split("\\s+"));
 
     private FhirResourceTypes() {
+    }
+
+    /** Whether {@code name} is an R4 resource type. */
+    static boolean isR4(String name) {
+        return R4.contains(name);
     }
 }
