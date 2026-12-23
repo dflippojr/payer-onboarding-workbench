@@ -576,6 +576,26 @@ class MaskedTextTest {
             return "{\"cards\":[],\"systemActions\":[{\"type\":\"update\",\"description\":\"d\",\"resource\":" + resource + "}]}";
         }
 
+        @Test
+        void onlyAnotherMajorCrdVersionBreaksTheVersionRule() {
+            HttpExchange silent = discovery(200, "{\"services\":[]}");
+            assertEquals(List.of("ig.version"), brokenBy("1.0.0", silent, "2.0.1"));
+            assertEquals(List.of("ig.version"), brokenBy("1.0.0", null, "2.0.1"));
+            assertEquals(List.of(), brokenBy("2.1.0", silent, "2.0.1"));
+            assertEquals(List.of(), brokenBy("1.0.0", silent, null));
+            assertEquals(List.of(), brokenBy("1.0.0", silent, " "));
+            // Discovery is read first, and the check judges what it names.
+            assertEquals(List.of(), brokenBy("1.0.0", discovery(200,
+                    "{\"services\":[],\"extension\":{\"igVersion\":\"2.0.1\"}}"), "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenBy(Support.parseJson("{\"cards\":[]}").orElseThrow(),
+                    "{\"cards\":[]}", silent, "2.0.1"));
+        }
+
+        private static List<String> brokenBy(String named, HttpExchange discovery, String recorded) {
+            String body = "{\"cards\":[],\"x\":\"http:\\/\\/hl7.org\\/fhir\\/us\\/davinci-crd\\/p|" + named + "\"}";
+            return HookAnswerRules.brokenBy(Support.parseJson(body).orElseThrow(), body, discovery, recorded);
+        }
+
         private static final String CARD = "{\"summary\":\"s\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}";
     }
 

@@ -21,8 +21,8 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
 
     /** How the validator's message about a reference to something else than a Coverage starts; the reference follows. */
     private static final String NOT_A_COVERAGE = "coverage must reference a Coverage (Coverage/[id]), got: ";
-    /** A resource type in a reference: a path segment such as {@code Patient/}, but not {@code FHIR/} or {@code R4/}. */
-    private static final Pattern TYPE = Pattern.compile("(?<![^/])[A-Z][a-z][A-Za-z]*+/");
+    /** A path segment that may be a resource type; {@link FhirResourceTypes} says whether it is one. */
+    private static final Pattern SEGMENT = Pattern.compile("(?<![^/])([A-Za-z]++)/");
     /** What may follow {@code Coverage/}, with any part of it missing. */
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9\\-.]*+(/_history/[A-Za-z0-9\\-.]*+)?");
 
@@ -75,10 +75,9 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
 
     /** Whether the validator finds an ERROR in the coverage information of {@code answer}. */
     static boolean fails(JsonNode answer) {
-        List<Result> results = new ArrayList<>();
-        collectResponse(answer, "answer", results);
-        return results.stream().flatMap(result -> result.violations().stream())
-                .anyMatch(violation -> violation.severity() == CoverageInformationValidator.Severity.ERROR);
+        return HookAnswerRules.anyResource(answer, resource -> HookAnswerRules.anyNode(List.of(resource),
+                node -> CoverageLocationCheck.isCoverageInfo(node) && CoverageInformationValidator.validate(node).stream()
+                        .anyMatch(violation -> violation.severity() == CoverageInformationValidator.Severity.ERROR)));
     }
 
     /**
@@ -100,12 +99,14 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
         }
         String type = null;
         int end = 0;
-        for (Matcher m = TYPE.matcher(reference); m.find(); ) {
-            type = m.group();
-            end = m.end();
+        for (Matcher m = SEGMENT.matcher(reference); m.find(); ) {
+            if (FhirResourceTypes.R4.contains(m.group(1))) {
+                type = m.group(1);
+                end = m.end();
+            }
         }
         return type == null
-                || type.equals("Coverage/") && ID.matcher(Masked.visible(reference.substring(end))).matches();
+                || type.equals("Coverage") && ID.matcher(Masked.visible(reference.substring(end))).matches();
     }
 
     private static void collectResponse(JsonNode json, String serviceId, List<Result> results) {

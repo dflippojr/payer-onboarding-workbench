@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.github.dflippojr.payerworkbench.core.DiagnosticCheck;
 import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.HookResponse;
+import io.github.dflippojr.payerworkbench.core.HttpExchange;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
 import java.util.List;
@@ -39,7 +40,7 @@ public final class IgVersionCheck implements DiagnosticCheck {
 
     @Override
     public List<Finding> evaluate(RunObservations obs) {
-        Optional<Observed> observed = fromDiscovery(obs).or(() -> fromHookResponses(obs));
+        Optional<Observed> observed = fromDiscovery(obs.discovery()).or(() -> fromHookResponses(obs));
         String expected = obs.connection().igVersion();
         if (observed.isEmpty()) {
             if (obs.discovery() == null || !Support.isSuccess(obs.discovery().status())) {
@@ -117,11 +118,24 @@ public final class IgVersionCheck implements DiagnosticCheck {
                 && Masked.whole(obs.discovery().responseBody());
     }
 
-    private static Optional<Observed> fromDiscovery(RunObservations obs) {
-        if (obs.discovery() == null || obs.discovery().status() != 200) {
+    /**
+     * Whether {@code hookBody} names a CRD version this check FAILs against {@code expected}, when {@code discovery},
+     * which is read first, names none.
+     */
+    static boolean fails(HttpExchange discovery, String hookBody, String expected) {
+        if (expected == null || expected.isBlank() || fromDiscovery(discovery).isPresent()) {
+            return false;
+        }
+        // The check reads a recorded body, whose strings were written anew without escaped slashes.
+        Matcher m = VERSIONED_CANONICAL.matcher(hookBody.replace("\\/", "/"));
+        return m.find() && !major(normalize(expected)).equals(major(normalize(m.group(1))));
+    }
+
+    private static Optional<Observed> fromDiscovery(HttpExchange discovery) {
+        if (discovery == null || discovery.status() != 200) {
             return Optional.empty();
         }
-        Optional<JsonNode> json = Support.parseJson(obs.discovery().responseBody());
+        Optional<JsonNode> json = Support.parseJson(discovery.responseBody());
         if (json.isEmpty()) {
             return Optional.empty();
         }

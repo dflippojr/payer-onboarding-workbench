@@ -575,7 +575,8 @@ final class RunAttempt {
     private Outcome parseMasked(Map<String, Object> details) {
         CdsHookResponse parsed = response;
         response = null;
-        JsonNode json = readJson(recorder.events(PayerCallPhase.HOOK).getLast().responseBody());
+        String body = recorder.events(PayerCallPhase.HOOK).getLast().responseBody();
+        JsonNode json = readJson(body);
         if (json == null || !json.isObject()) {
             return Outcome.fail("The hook response is not a JSON object");
         }
@@ -583,7 +584,11 @@ final class RunAttempt {
         if (cards > MAX_CARDS) {
             return tooManyCards(cards, details);
         }
-        List<String> broken = HookAnswerRules.brokenBy(json);
+        List<String> broken = brokenRules(json, body, discovery, record.igVersion());
+        if (broken == null) {
+            return Outcome.fail("The rules for the hook response could not be applied; its text was masked, so the "
+                    + "reason is not shown");
+        }
         if (!broken.isEmpty()) {
             return Outcome.fail("The hook response breaks the rules of " + String.join(", ", broken)
                     + "; its text was masked, so the problems are not shown");
@@ -596,6 +601,15 @@ final class RunAttempt {
         details.put("systemActions", parsed.systemActions().size());
         return Outcome.pass("Parsed " + cards + " cards and " + parsed.systemActions().size()
                 + " system actions; the text of the response was masked, so it is not shown");
+    }
+
+    /** The checks an original answer breaks, or null when they failed: their exception could quote it. */
+    static List<String> brokenRules(JsonNode answer, String body, HttpExchange discovery, String igVersion) {
+        try {
+            return HookAnswerRules.brokenBy(answer, body, discovery, igVersion);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     private List<Finding> diagnose() {

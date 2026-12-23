@@ -67,9 +67,26 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
 
     /** Whether {@code answer} carries coverage information where CRD does not allow it. */
     static boolean fails(JsonNode answer) {
-        CappedLines misplaced = new CappedLines();
-        locate(answer, "answer", new CappedLines(), new CappedLines(), misplaced);
-        return !misplaced.isEmpty();
+        return HookAnswerRules.anyResource(answer, CoverageLocationCheck::isMisplacedIn);
+    }
+
+    /** {@link #classify} without the places, for an answer of any depth. */
+    private static boolean isMisplacedIn(JsonNode resource) {
+        boolean allowed = CONTEXT.contains(resource.path("resourceType").asText());
+        List<JsonNode> others = new ArrayList<>();
+        for (var fields = resource.fields(); fields.hasNext(); ) {
+            var field = fields.next();
+            if (allowed && field.getKey().equals("extension") && field.getValue().isArray()) {
+                field.getValue().forEach(extension -> {
+                    if (!isCoverageInfo(extension)) {
+                        others.add(extension);
+                    }
+                });
+            } else {
+                others.add(field.getValue());
+            }
+        }
+        return HookAnswerRules.anyNode(others, CoverageLocationCheck::isCoverageInfo);
     }
 
     private static void locate(JsonNode json, String serviceId, CappedLines inSystemActions,
@@ -172,7 +189,7 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
         }
     }
 
-    private static boolean isCoverageInfo(JsonNode node) {
+    static boolean isCoverageInfo(JsonNode node) {
         return node.isObject() && COVERAGE_INFORMATION_URL.equals(node.path("url").asText(null));
     }
 }
