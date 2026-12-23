@@ -24,7 +24,8 @@ import java.util.regex.Pattern;
  *       one being read at this level: the outermost text, or the decoded string the tree path hands down.
  *   <li>The rest, each value that read held by a placeholder, goes to the text rules once, so a secret name, form key
  *       or header line in the text still masks the value after it: a placeholder the rules mask takes its value with
- *       it.
+ *       it. A secret key in prose whose value runs into the cut of the step before is masked with it: one mask, the cut's
+ *       ({@link Redactor#redactBeforeCut}).
  *   <li>Fail closed: if any decoding of the result's JSON escapes ({@link JsonRedaction#unescaped}, one level at a
  *       time) still holds a value the text rules meet as sensitive ({@link Redactor#meets}: a rule writes a mask over
  *       bytes that are not exactly the form it writes), the whole text is the mask. The text rules read only the
@@ -144,8 +145,9 @@ final class ProseRedaction {
         prose.append(text, copied, text.length());
         boolean maskTail = proseFailed >= 0 && hasVocabulary(text.substring(failed));
         String head = maskTail ? prose.substring(0, proseFailed) : prose.toString();
-        String out = Redactor.redact(head, null);
-        if (!settled(out, true)) {
+        // Before a cut, a prose key's value reads on into the cut's mask, as spelled and at every decoding.
+        String out = maskTail ? Redactor.redactBeforeCut(head) : Redactor.redact(head, null);
+        if (!settled(out, true, maskTail ? Redactor.ProseKeys.READ_TO_CUT : Redactor.ProseKeys.READ)) {
             return Redactor.maskedWhole(text);
         }
         String restored = values.isEmpty() ? out : restore(out, values);
@@ -202,7 +204,7 @@ final class ProseRedaction {
 
     /**
      * Whether {@code text}, or any decoding of its JSON escapes ({@link JsonRedaction#unescaped}, one level at a time),
-     * holds secret vocabulary: an armor header, a secret name whose value is not already the mask ({@link #keyName}),
+     * holds secret vocabulary: the armor word in any letter case ({@link Redactor#holdsArmorWord}), a secret name whose value is not already the mask ({@link #keyName}),
      * with a {@code kty} a JWK private member's quoted name so, or a value the text rules meet as sensitive ({@link #meetsSecret}). A text whose escapes still decode
      * after {@link JsonRedaction#MAX_KEY_LEVELS} levels counts as holding it.
      */
@@ -213,9 +215,9 @@ final class ProseRedaction {
             // As spelled, a name whose value already is the mask is the Redactor's own output read again; in a decoding,
             // where quotes of several levels meet, every name used as a key counts.
             boolean decoded = level > 0;
-            if (pass.contains("-----BEGIN") || keyName(SECRET_NAME, pass, decoded)
+            if (Redactor.holdsArmorWord(pass) || keyName(SECRET_NAME, pass, decoded)
                     || (pass.contains("kty") && keyName(PRIVATE_NAME, pass, decoded))
-                    || (decoded ? Redactor.meetsInDecoding(above, pass, true) : meetsSecret(pass, true))) {
+                    || (decoded ? Redactor.meetsInDecoding(above, pass, true, Redactor.ProseKeys.READ) : meetsSecret(pass, true))) {
                 return true;
             }
             String next = JsonRedaction.unescaped(pass);
@@ -235,16 +237,18 @@ final class ProseRedaction {
      * sensitive ({@link #meetsSecret}), read at every escape level below the one they read. A text whose escapes still decode after
      * {@link JsonRedaction#MAX_KEY_LEVELS} levels is not settled. {@code jwkContext}: whether a {@code kty} name in a
      * decoding makes every JWK private member name in it a secret one, as it does for the text rules' own text; the
-     * outermost output and a tree's are read without it, since their JWKs were read on the tree.
+     * outermost output and a tree's are read without it, since their JWKs were read on the tree. {@code proseKeys}: how the
+     * secret keys in prose are judged ({@link Redactor.ProseKeys}); in the outermost output and a tree's one that has a
+     * value was judged where it stands, with the values held out, and one that ends its string is judged here.
      */
-    static boolean settled(String out, boolean jwkContext) {
+    static boolean settled(String out, boolean jwkContext, Redactor.ProseKeys proseKeys) {
         String pass = out;
         for (int level = 0; ; level++) {
             String next = JsonRedaction.unescaped(pass);
             if (next == null) {
                 return true;
             }
-            if (level + 1 > JsonRedaction.MAX_KEY_LEVELS || Redactor.meetsInDecoding(pass, next, jwkContext)) {
+            if (level + 1 > JsonRedaction.MAX_KEY_LEVELS || Redactor.meetsInDecoding(pass, next, jwkContext, proseKeys)) {
                 return false;
             }
             pass = next;

@@ -9,6 +9,8 @@ import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Validates every coverage-information extension in action resources using the router's CRD 2.2.1 rules. */
 public final class CoverageInformationCheck implements DiagnosticCheck {
@@ -16,6 +18,13 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
     public static final String CHECK_ID = "response.coverage-information";
 
     private record Result(String location, List<CoverageInformationValidator.Violation> violations) { }
+
+    /** How the validator's message about a reference to something else than a Coverage starts; the reference follows. */
+    private static final String NOT_A_COVERAGE = "coverage must reference a Coverage (Coverage/[id]), got: ";
+    /** A path segment that may be a resource type; {@link FhirResourceTypes} says whether it is one. */
+    private static final Pattern SEGMENT = Pattern.compile("(?<![^/])([A-Za-z]++)/");
+    /** What may follow {@code Coverage/}, with any part of it missing. */
+    private static final Pattern ID = Pattern.compile("[A-Za-z0-9\\-.]*+(/_history/[A-Za-z0-9\\-.]*+)?");
 
     @Override
     public String id() {
@@ -25,8 +34,13 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
     @Override
     public List<Finding> evaluate(RunObservations obs) {
         List<Result> results = new ArrayList<>();
+        CappedLines notJudged = new CappedLines();
         for (HookResponse hook : obs.hookResponses()) {
             if (!Support.isSuccess(hook.exchange().status())) {
+                continue;
+            }
+            if (Masked.whole(hook.exchange().responseBody())) {
+                notJudged.add(hook.serviceId() + ": the whole answer");
                 continue;
             }
             JsonNode json = Support.parseJson(hook.exchange().responseBody()).orElse(null);
@@ -35,10 +49,64 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
             }
             collectResponse(json, hook.serviceId(), results);
         }
-        if (results.isEmpty()) {
-            return List.of();
+        List<Result> judged = new ArrayList<>();
+        for (Result result : results) {
+            List<CoverageInformationValidator.Violation> violations = new ArrayList<>(result.violations());
+            if (violations.removeIf(CoverageInformationCheck::judgesAMaskedReference)) {
+                notJudged.add(result.location() + ": the coverage reference");
+                if (violations.isEmpty()) {
+                    continue;
+                }
+            }
+            judged.add(new Result(result.location(), violations));
         }
-        return List.of(finding(results));
+        List<Finding> findings = new ArrayList<>();
+        if (!judged.isEmpty()) {
+            findings.add(finding(judged));
+        }
+        if (!notJudged.isEmpty()) {
+            findings.removeIf(f -> f.severity() == Severity.PASS);
+            findings.add(Masked.notJudged(CHECK_ID, "Part of the coverage information",
+                    "Whether the texts listed in the evidence follow the CRD 2.2.1 profile is not known.",
+                    notJudged.join("\n")));
+        }
+        return findings;
+    }
+
+    /** Whether the validator finds an ERROR in the coverage information of {@code answer}. */
+    static boolean fails(JsonNode answer) {
+        return HookAnswerRules.anyResource(answer, resource -> HookAnswerRules.anyNode(List.of(resource),
+                node -> CoverageLocationCheck.isCoverageInfo(node) && CoverageInformationValidator.validate(node).stream()
+                        .anyMatch(violation -> violation.severity() == CoverageInformationValidator.Severity.ERROR)));
+    }
+
+    /**
+     * Whether the validator refused a coverage reference, which its message quotes, that may have been right before it
+     * was masked. Every other value it judges must be a fixed code or a date, which a masked value could not have been.
+     */
+    private static boolean judgesAMaskedReference(CoverageInformationValidator.Violation violation) {
+        return violation.message().startsWith(NOT_A_COVERAGE)
+                && mayNameACoverage(violation.message().substring(NOT_A_COVERAGE.length()));
+    }
+
+    /**
+     * Whether what is left of a masked reference leaves open that it named a Coverage: it shows no resource type, or
+     * it shows Coverage and after it nothing that an id could not hold.
+     */
+    private static boolean mayNameACoverage(String reference) {
+        if (!Masked.in(reference)) {
+            return false;
+        }
+        String type = null;
+        int end = 0;
+        for (Matcher m = SEGMENT.matcher(reference); m.find(); ) {
+            if (FhirResourceTypes.isR4(m.group(1))) {
+                type = m.group(1);
+                end = m.end();
+            }
+        }
+        return type == null
+                || type.equals("Coverage") && ID.matcher(Masked.visible(reference.substring(end))).matches();
     }
 
     private static void collectResponse(JsonNode json, String serviceId, List<Result> results) {

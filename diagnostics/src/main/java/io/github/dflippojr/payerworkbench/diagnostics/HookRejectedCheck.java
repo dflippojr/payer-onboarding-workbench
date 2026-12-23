@@ -52,13 +52,18 @@ public final class HookRejectedCheck implements DiagnosticCheck {
                     (unauthenticated ? "Hook request without credentials rejected by " : "Hook credential rejected by ")
                             + hook.serviceId() + " (HTTP " + exchange.status() + ")",
                     rejected + " Reason: "
-                            + (reason.isBlank() ? (error.isBlank() ? "payer supplied no reason" : error) : reason)
+                            + (reason.isBlank() ? (error.isBlank() ? noReason(exchange, header) : error) : reason)
                             + (scope.isBlank() ? "" : ". Required scope: " + scope) + ".",
                     Support.describe(exchange) + "\nWWW-Authenticate: " + (header.isBlank() ? "(missing)" : header),
                     unauthenticated ? "Configure the authentication this payer requires (an authType other than "
                             + "NONE, with its client id and credential) and run again." : fix(error, scope)));
         }
         return findings;
+    }
+
+    private static String noReason(HttpExchange exchange, String header) {
+        return Masked.whole(exchange.responseBody()) || Masked.toTheEnd(header)
+                ? "could not be read, the text was masked" : "payer supplied no reason";
     }
 
     private static String value(List<AuthChallenge> challenges, JsonNode body, String name) {

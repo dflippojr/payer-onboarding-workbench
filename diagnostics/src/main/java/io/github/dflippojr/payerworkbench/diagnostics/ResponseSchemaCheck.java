@@ -44,6 +44,7 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
     @Override
     public List<Finding> evaluate(RunObservations obs) {
         List<Finding> findings = new ArrayList<>();
+        CappedLines notJudged = new CappedLines();
         int cardCount = 0;
         int okCalls = 0;
         for (HookResponse hook : obs.hookResponses()) {
@@ -66,6 +67,10 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
                                 + "guide; the response body usually names the field it rejected."));
                 continue;
             }
+            if (Masked.whole(exchange.responseBody())) {
+                notJudged.add(label + ": the whole answer");
+                continue;
+            }
             Optional<JsonNode> json = Support.parseJson(exchange.responseBody());
             if (json.isEmpty() || !json.get().isObject()) {
                 findings.add(fail(label, "response body is not a JSON object", exchange));
@@ -73,21 +78,13 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
             }
             CappedLines problems = new CappedLines();
             CappedLines warnings = new CappedLines();
-            JsonNode cards = json.get().get("cards");
-            if (cards == null || !cards.isArray()) {
-                problems.add("missing required \"cards\" array (send [] when there is nothing to say)");
-            } else {
-                for (int i = 0; i < cards.size(); i++) {
-                    cardCount++;
-                    validateCard(cards.get(i), "cards[" + i + "]", problems, warnings);
+            validate(json.get(), problems, warnings);
+            JsonNode cards = json.get().path("cards");
+            for (int i = 0; cards.isArray() && i < cards.size(); i++) {
+                cardCount++;
+                if (summaryLengthUnknown(cards.get(i).path("summary").asText())) {
+                    notJudged.add(label + ": the length of cards[" + i + "].summary (limit " + MAX_SUMMARY + ")");
                 }
-            }
-            // A JSON null is an absent value, as for selectionBehavior below.
-            JsonNode actions = json.get().path("systemActions");
-            if (actions.isArray()) {
-                validateActions(actions, "systemActions", problems, warnings);
-            } else if (!actions.isMissingNode() && !actions.isNull()) {
-                problems.add("\"systemActions\" is not an array");
             }
             if (!problems.isEmpty()) {
                 findings.add(fail(label, problems.join("\n"), exchange));
@@ -102,6 +99,11 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
                 okCalls++;
             }
         }
+        if (!notJudged.isEmpty()) {
+            findings.add(Masked.notJudged(CHECK_ID, "Part of the hook responses",
+                    "Whether the texts listed in the evidence follow the CDS Hooks card format is not known.",
+                    notJudged.join("\n")));
+        }
         if (findings.isEmpty() && okCalls > 0) {
             findings.add(new Finding(CHECK_ID, Severity.PASS, "Hook responses are well-formed",
                     "Every hook response was valid CDS Hooks JSON, and every card had a summary, a valid "
@@ -113,6 +115,34 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
         return findings;
     }
 
+    /** Whether {@code answer}, a JSON object, breaks a rule this check FAILs. */
+    static boolean fails(JsonNode answer) {
+        CappedLines problems = new CappedLines();
+        validate(answer, problems, new CappedLines());
+        return !problems.isEmpty();
+    }
+
+    private static void validate(JsonNode answer, CappedLines problems, CappedLines warnings) {
+        JsonNode cards = answer.path("cards");
+        if (!cards.isArray()) {
+            problems.add("missing required \"cards\" array (send [] when there is nothing to say)");
+        }
+        for (int i = 0; cards.isArray() && i < cards.size(); i++) {
+            validateCard(cards.get(i), "cards[" + i + "]", problems, warnings);
+        }
+        JsonNode actions = answer.path("systemActions");
+        if (actions.isArray()) {
+            validateActions(actions, "systemActions", problems, warnings);
+        } else if (isPresent(actions)) {
+            problems.add("\"systemActions\" is not an array");
+        }
+    }
+
+    /** Whether a masked summary may be over the limit or not: what is left of it is within. */
+    private static boolean summaryLengthUnknown(String summary) {
+        return Masked.in(summary) && Masked.visibleLength(summary) <= MAX_SUMMARY;
+    }
+
     private static void validateCard(JsonNode card, String path, CappedLines problems, CappedLines warnings) {
         if (!card.isObject()) {
             problems.add(path + " is not a JSON object");
@@ -121,8 +151,9 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
         JsonNode summary = card.get("summary");
         if (summary == null || !summary.isTextual() || summary.asText().isBlank()) {
             problems.add(path + ".summary is missing");
-        } else if (summary.asText().length() > MAX_SUMMARY) {
-            warnings.add(path + ".summary is " + summary.asText().length() + " characters (limit " + MAX_SUMMARY + ")");
+        } else if (Masked.visibleLength(summary.asText()) > MAX_SUMMARY) {
+            warnings.add(path + ".summary is " + (Masked.in(summary.asText()) ? "at least " : "")
+                    + Masked.visibleLength(summary.asText()) + " characters (limit " + MAX_SUMMARY + ")");
         }
         JsonNode indicator = card.get("indicator");
         if (indicator == null || !indicator.isTextual()) {

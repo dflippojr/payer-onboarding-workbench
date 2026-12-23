@@ -464,14 +464,25 @@ final class JsonRedaction {
         if (reader.opensAKey) {
             throw new UnterminatedKey();
         }
+        // The caller's tree is read before the passes, so a call its own code makes to the Redactor is never part of one.
+        return plain(Redactor.inPasses(() -> redactSettled(root), JsonRedaction::redactSettled, () -> {
+            throw new Unreadable();
+        }));
+    }
+
+    /**
+     * {@code root}, a tree, redacted in one pass.
+     *
+     * @throws Unreadable if a decoding of the output holds what the text rules mask, as for a text ({@link Redactor#redact})
+     */
+    private static Node redactSettled(Node root) {
         Node redacted = redact(root, 0);
         StringBuilder written = new StringBuilder();
         write(redacted, written);
-        if (!ProseRedaction.settled(written.toString(), false)) {
-            // As for a text (Redactor#redact): a decoding of the output holds what the text rules mask.
+        if (!ProseRedaction.settled(written.toString(), false, Redactor.ProseKeys.STRING_ENDS)) {
             throw new Unreadable();
         }
-        return plain(redacted);
+        return redacted;
     }
 
     /**
@@ -1182,8 +1193,12 @@ final class JsonRedaction {
         }
     }
 
-    /** A quote that a colon follows: where a decoding of a name reads one member's name ending and its value starting. */
-    private static final java.util.regex.Pattern MEMBER_BOUNDARY = java.util.regex.Pattern.compile("\"[ \\t\\r\\n]*:");
+    /**
+     * A quote that a colon follows, with any {@link Redactor#SEPARATOR_CHARACTERS} between: where a decoding of a name
+     * reads one member's name ending and its value starting.
+     */
+    private static final java.util.regex.Pattern MEMBER_BOUNDARY = java.util.regex.Pattern.compile(
+            "\"[" + Redactor.SEPARATOR_CHARACTERS + "]*:");
 
     /**
      * Whether a member name, or a decoding of its JSON escapes one level at a time ({@link #unescaped}), holds a quote that

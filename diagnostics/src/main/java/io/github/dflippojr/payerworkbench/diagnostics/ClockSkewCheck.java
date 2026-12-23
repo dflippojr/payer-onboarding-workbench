@@ -49,6 +49,7 @@ public final class ClockSkewCheck implements DiagnosticCheck {
     public List<Finding> evaluate(RunObservations obs) {
         List<Finding> findings = new ArrayList<>();
         List<String> verified = new ArrayList<>();
+        CappedLines notJudged = new CappedLines();
         for (HttpExchange exchange : obs.exchanges()) {
             Optional<Instant> serverNow = Support.serverDate(exchange);
             Measurement m = serverNow.map(now -> measure(obs, exchange, now)).orElse(null);
@@ -73,9 +74,16 @@ public final class ClockSkewCheck implements DiagnosticCheck {
                                 + "for JWT iat (issued-at) and exp (expiry) times would reject it.",
                         Support.describe(exchange) + "\n" + m.evidence(),
                         "Sync the client host's clock with NTP."));
+            } else if (rejected && Masked.mayHideWords(exchange.responseBody())) {
+                notJudged.add(Support.describe(exchange));
             } else if (m != null && m.iat() != null && Support.isSuccess(exchange.status())) {
                 verified.add(exchange.url() + " (iat offset " + m.skewSeconds() + " s)");
             }
+        }
+        if (!notJudged.isEmpty()) {
+            findings.add(Masked.notJudged(CHECK_ID, "Clock skew",
+                    "The payer rejected a request, and its reason may name token timing where it was masked.",
+                    notJudged.join("\n")));
         }
         if (findings.isEmpty() && !verified.isEmpty()) {
             findings.add(new Finding(CHECK_ID, Severity.PASS, "Client and payer clocks agree",

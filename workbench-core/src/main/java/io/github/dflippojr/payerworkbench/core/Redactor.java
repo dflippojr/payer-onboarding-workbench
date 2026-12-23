@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -16,6 +17,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -26,23 +29,31 @@ import java.util.stream.Collectors;
  * shown or written to a report.
  *
  * <p>Covers {@code Bearer}, {@code Basic}, {@code Token} and {@code DPoP} credentials (a
- * {@code Bearer} one also URL-encoded, {@code Bearer%20} or {@code Bearer+}), JWT signatures
+ * {@code Bearer} one also URL-encoded, {@code Bearer%20} or {@code Bearer+}; the scheme's separator may be any
+ * separator class character, such as a no-break space, read as a space, and after {@code Token} or {@code DPoP} any but
+ * a line break), JWT signatures, over the whole base64 and base64url alphabet (the end of one may stay where the text
+ * spells part of the token in escapes)
  * (the header and payload stay readable because their claims are useful for diagnosis, unless the rules meet a
  * sensitive value in a decoded claim ({@link #secretBearing}), when the token is masked whole), PEM
- * blocks and PGP private key blocks (whole, their armor header and footer too), the private members of a JWK ({@link #JWK_PRIVATE_MEMBERS}
+ * blocks and PGP private key blocks (whole, their armor header and footer too, in any letter case), the private members of a JWK ({@link #JWK_PRIVATE_MEMBERS}
  * of a JSON object with a {@code kty} member, also in JSON nested in JSON strings at any
  * depth), and the values of well-known secret fields such as {@code client_secret},
  * {@code access_token} and {@code private_key} in form and query bodies and in JSON (any
  * value, including an object such as a private JWK, also in JSON nested in JSON strings at any
- * depth and in JSON whose quotes are spelled {@code \\u0022}; see {@link #isSecretField(String)}). The value of a
+ * depth and in JSON whose quotes are spelled {@code \\u0022}; see {@link #isSecretField(String)}; a form key also
+ * spelled with percent escapes, {@code client%5Fsecret}), and the value of such a name used as a key in prose,
+ * YAML-style or between single quotes ({@code client_secret: value}, {@link #PROSE_KEY}). The value of a
  * credential header ({@link #isSensitiveHeader(String)}, such as {@code Cookie}) is
  * masked in a header map, in a {@code Name: value} line of free text and in a JSON field
- * of that name. A JSON member name is read as JSON reads it, a {@code \\u} escape as the
+ * of that name; in all three an {@code Authorization}-style value keeps its first word only if it is one of
+ * {@link #AUTH_SCHEMES}. A JSON member name is read as JSON reads it, a {@code \\u} escape as the
  * character it spells ({@code "kt\\u0079"} is {@code kty}). It is a safety net, not a
  * guarantee: callers should still avoid passing secrets around in the first place.
  *
- * <p>Out of scope (#262): other schemes in free text, such as {@code Digest response=...}
- * (an {@code Authorization} header or line is still masked whole); URL-encoded separators
+ * <p>Out of scope (#262): other schemes in free text, such as {@code Digest}, {@code Negotiate}, {@code HOBA},
+ * {@code GNAP} or {@code OAuth} credentials ({@code Digest response=...}; an {@code Authorization} header or line is
+ * still masked whole); a short all-letter token, with no digit or symbol, after a scheme or a secret key in prose,
+ * which is read as a prose word ({@link #PROSE_WORD}) whatever it holds; URL-encoded separators
  * after any scheme but {@code Bearer}; JWK member names outside an object with a
  * {@code kty} member, so an ordinary field named {@code d} or {@code k} is kept (except in
  * text too tangled to find the JWKs in linear time, where every such name is masked); in a
@@ -59,6 +70,54 @@ public final class Redactor {
     /** Where an armor footer starts: the label of the header it closes follows, then {@link #ARMOR_DASHES}. */
     private static final String ARMOR_END = "-----END ";
     private static final String ARMOR_DASHES = "-----";
+
+    /**
+     * {@code text} with the armor word and label of every armor line in capitals, the one spelling the armor rules
+     * read: a header or footer in any letter case ({@code -----begin private key-----}, {@code -----Begin Private
+     * Key-----}) is the same armor in capitals. Only ASCII letters change, so the copy has the text's length and every
+     * index in it is the same index in the text: masks found in it are applied to the text as it came. At every
+     * {@code -----} the word after it is compared ignoring case, and only the run of label characters after a word is
+     * read, so the text is read in linear time.
+     */
+    static String armorInCapitals(String text) {
+        char[] out = null;
+        for (int at = text.indexOf(ARMOR_DASHES); at >= 0; at = text.indexOf(ARMOR_DASHES, at + 1)) {
+            int word = at + ARMOR_DASHES.length();
+            int length = text.regionMatches(true, word, "BEGIN ", 0, 6) ? 6
+                    : text.regionMatches(true, word, "END ", 0, 4) ? 4 : 0;
+            if (length == 0) {
+                continue;
+            }
+            int end = word + length;
+            while (end < text.length() && (isArmorLabelChar(text.charAt(end))
+                    || text.charAt(end) >= 'a' && text.charAt(end) <= 'z')) {
+                end++;
+            }
+            for (int i = word; i < end; i++) {
+                char c = text.charAt(i);
+                if (c >= 'a' && c <= 'z') {
+                    out = out == null ? text.toCharArray() : out;
+                    out[i] = (char) (c - 'a' + 'A');
+                }
+            }
+        }
+        return out == null ? text : new String(out);
+    }
+
+    /**
+     * Whether {@code text} holds the armor word {@code -----BEGIN} in any letter case, whatever follows it: a space, any
+     * other character or the end of the text. Fail closed: wider than the armor rules, which read a header only before
+     * its space. The letters are compared as {@link String#regionMatches(boolean, int, String, int, int)} compares them,
+     * which also reads U+0130 and U+0131 as {@code I}; the replay check reads the same letters.
+     */
+    static boolean holdsArmorWord(String text) {
+        for (int at = text.indexOf(ARMOR_DASHES); at >= 0; at = text.indexOf(ARMOR_DASHES, at + 1)) {
+            if (text.regionMatches(true, at + ARMOR_DASHES.length(), "BEGIN", 0, 5)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * A private key header, PEM or PGP ({@code PRIVATE KEY BLOCK}), not already masked. One that is in no
@@ -101,11 +160,19 @@ public final class Redactor {
     private static final String ESCAPED_SPACE_OR_TAB = "\\\\++(?:t|u00(?:20|09))";
 
     /**
+     * A separator after a scheme that is an ordinary word too ({@code Token}, {@code DPoP}): any of
+     * {@link #SEPARATOR_CHARACTERS} but a line break ({@code \\R}), so a no-break space, any other Unicode space, a
+     * format or a control character separates a credential from its scheme as a space does.
+     */
+    private static final String SCHEME_SPACE = "[" + Redactor.SEPARATOR_CHARACTERS + "&&[^\\n\\x0B\\f\\r\\u0085\\u2028\\u2029]]";
+
+    /**
      * A scheme (group 1), its token68 part (group 2, which may be URL-encoded) and anything else up to
      * the next whitespace, quote, comma, semicolon or backslash (group 3), so a {@code token:suffix} is
      * masked whole. After {@code Bearer} the space may be URL-encoded too ({@code Bearer%20},
-     * {@code Bearer+}), also right after another escape ({@code %3A%20Bearer%20}). After {@code Token}
-     * and {@code DPoP}, ordinary words, only spaces and tabs are: a word on the next line
+     * {@code Bearer+}), also right after another escape ({@code %3A%20Bearer%20}), and after {@code Bearer} and
+     * {@code Basic} it is any of {@link #SEPARATOR_CHARACTERS}. After {@code Token}
+     * and {@code DPoP}, ordinary words, only {@link #SCHEME_SPACE} is: a word on the next line
      * ({@code a bearer token}, then a JWT) is not their credential. The whitespace may be written as a JSON
      * escape ({@link #ESCAPED_WHITESPACE}, after {@code Token} and {@code DPoP} {@link #ESCAPED_SPACE_OR_TAB}),
      * read in place, not decoded first. Both parts read a
@@ -116,7 +183,8 @@ public final class Redactor {
      */
     private static final Pattern AUTH_SCHEME = Pattern.compile(
             "(?i)(?:" + WORD_START + "|(?<=%[0-9A-F]{2})(?=Bearer))(Bearer|Basic|Token|DPoP)"
-                    + "(?:(?:[ \\t]|" + ESCAPED_SPACE_OR_TAB + ")++|(?<=Bearer|Basic)(?:\\s|" + ESCAPED_WHITESPACE + ")++"
+                    + "(?:(?:" + SCHEME_SPACE + "|" + ESCAPED_SPACE_OR_TAB + ")++|(?<=Bearer|Basic)(?:["
+                    + Redactor.SEPARATOR_CHARACTERS + "]|" + ESCAPED_WHITESPACE + ")++"
                     + "|(?<=Bearer)(?:%20|\\+))(?!(?:realm|error|error_description|scope)\\s*=\\s*[^\\s,])"
                     + "((?:[A-Za-z0-9\\-._~+/%]++|" + ESCAPED_TOKEN_CHAR + ")++=*)"
                     + "((?:[^\\s\"',;\\\\]++|" + ESCAPED_TOKEN_CHAR + ")*+)");
@@ -127,7 +195,9 @@ public final class Redactor {
     /**
      * A run of token characters and dots, the unit a JWT is read from (#406 owner card after automated review r4):
      * possessive, so each character is read once, and maximal, so the punctuation that ends it never decides whether
-     * it is read. Only a run with an {@code eyJ} at a word start ({@link #JWT_HEADER}) is a token.
+     * it is read. Only a run with an {@code eyJ} at a word start ({@link #JWT_HEADER}) is a token. The run holds no
+     * {@code +}, {@code /} or {@code =}, or a URL's path and query would read as a token's header and payload; a
+     * signature, which may hold them, is read on past the run's end ({@link #endOfSignature}).
      */
     private static final Pattern TOKEN_RUN = Pattern.compile("(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]++");
 
@@ -137,8 +207,26 @@ public final class Redactor {
      */
     private static final Pattern JWT_HEADER = Pattern.compile(WORD_START + "eyJ");
 
+    /**
+     * The rest of a signature behind its {@link #TOKEN_RUN}: base64url characters and {@code +}, {@code /} and
+     * {@code =}, the last three also as a JSON escape at any depth of backslashes ({@code \\/}, or a {@code \}{@code uXXXX}
+     * escape in either hex case). No other escape is read, and a dot ends the signature. Possessive, so each character
+     * is read once.
+     */
+    private static final Pattern SIGNATURE_TAIL = Pattern.compile(
+            "(?:[A-Za-z0-9_+/=-]++|\\\\++(?:/|u00(?:2[BbFf]|3[Dd])))*+");
+
+    /**
+     * An {@code eyJ} right behind a signature symbol spelled as a {@code \}{@code uXXXX} escape: a word start once the escape
+     * is decoded, but not in the text as written, where the escape's last hex digit stands before it.
+     */
+    private static final Pattern ESCAPED_TOKEN_START = Pattern.compile("\\\\u00(?:2[BbFf]|3[Dd])eyJ");
+
     /** The claim checks of the outermost call on this thread ({@link TokenChecks}), or null outside one. */
     private static final ThreadLocal<TokenChecks> TOKEN_CHECKS = new ThreadLocal<>();
+
+    /** The pass this thread is in ({@link #inPasses}), or null outside one. */
+    private static final ThreadLocal<Pass> PASS = new ThreadLocal<>();
 
     /**
      * JSON field names whose values are always masked, lower case without {@code _} and {@code -}
@@ -197,22 +285,22 @@ public final class Redactor {
     /** The {@code kty} member name, each letter also as a {@code \\u} escape; it starts at the opening quote. */
     private static final Pattern KTY_NAME = Pattern.compile("\"" + spelled("kty", false) + "\"");
 
-    /** The {@code kty} member that makes a JSON object a JWK; it starts at the name's opening quote. */
-    private static final Pattern JWK_TYPE = Pattern.compile(KTY_NAME.pattern() + "\\s*:");
-
     /** A JSON number, {@code true} or {@code false}: a secret-named field holding one is masked too. */
     private static final String JSON_SCALAR = "-?+\\d[\\d.eE+-]*+|true\\b|false\\b";
 
     /**
      * The characters that read as whitespace between a member's name and its colon, as the body of a regex character
      * class (#368): every character {@link Character#isWhitespace} or {@link Character#isSpaceChar} accepts,
-     * {@code U+0085}, and every Unicode format character. A space is one of them, and each of the others is read as a
-     * space is there.
+     * {@code U+0085}, every Unicode format character and every control character ({@code \\p{Cc}}). A space is one of
+     * them, and each of the others is read as a space is there.
      */
-    static final String SEPARATOR_CHARACTERS = "\\s\\p{Z}\\u0085\\p{Cf}\\u001C-\\u001F";
+    static final String SEPARATOR_CHARACTERS = "\\s\\p{Z}\\p{Cf}\\p{Cc}";
 
     /** Whitespace between a member's name and its colon: any of {@link #SEPARATOR_CHARACTERS}. */
     private static final String KEY_SPACE = "[" + SEPARATOR_CHARACTERS + "]*+";
+
+    /** The {@code kty} member that makes a JSON object a JWK; it starts at the name's opening quote. */
+    private static final Pattern JWK_TYPE = Pattern.compile(KTY_NAME.pattern() + KEY_SPACE + ":");
 
     /**
      * A JSON field and its string or scalar value; group 1 is the name, checked with
@@ -277,17 +365,17 @@ public final class Redactor {
             BACKSLASH + "\"" + spelled("kty", true) + BACKSLASH + "\"");
 
     /** {@link #JWK_TYPE} inside JSON embedded in a JSON string; it starts at the backslash. */
-    private static final Pattern EMBEDDED_JWK_TYPE = Pattern.compile(EMBEDDED_KTY_NAME.pattern() + EMBEDDED_SPACE + ":");
+    private static final Pattern EMBEDDED_JWK_TYPE = Pattern.compile(EMBEDDED_KTY_NAME.pattern() + EMBEDDED_KEY_SPACE + ":");
 
     /** The name of a {@link #JWK_PRIVATE_MEMBERS} field, each letter also as a {@code \\u} escape, through its colon. */
-    private static final Pattern JWK_PRIVATE_NAME = Pattern.compile("\"" + privateNames(false) + "\"\\s*:");
+    private static final Pattern JWK_PRIVATE_NAME = Pattern.compile("\"" + privateNames(false) + "\"" + KEY_SPACE + ":");
 
     /** Whitespace in JSON embedded in a JSON string ({@link #EMBEDDED_SPACE}), as a pattern of its own. */
     private static final Pattern SPACE_RUN = Pattern.compile(EMBEDDED_SPACE);
 
     /** {@link #JWK_PRIVATE_NAME} inside JSON embedded in a JSON string; it starts at the backslash. */
     private static final Pattern EMBEDDED_JWK_PRIVATE_NAME = Pattern.compile(
-            BACKSLASH + "\"" + privateNames(true) + BACKSLASH + "\"" + EMBEDDED_SPACE + ":");
+            BACKSLASH + "\"" + privateNames(true) + BACKSLASH + "\"" + EMBEDDED_KEY_SPACE + ":");
 
     /** Header names whose values are always masked, lower case (see {@link #isSensitiveHeader(String)}). */
     static final Set<String> SENSITIVE_HEADERS = Set.of(
@@ -362,11 +450,65 @@ public final class Redactor {
                     + BACKSLASH + "(?![nrtbf\"]))*+");
 
     /**
+     * A form or query key spelled with letters, {@code _}, {@code -} and percent escapes (group 1), and its equals sign:
+     * a key some of whose characters are escapes is the name they spell ({@link #spellsSecretField}), so
+     * {@code client%5Fsecret} is {@code client_secret} and its value is masked as {@link #FORM_SECRET} masks one. The key
+     * starts where no letter, digit, separator or escape stands before it, or right after a JSON escape, as a word does
+     * ({@link #WORD_START}); an escaped {@code &} spells no key boundary, as it is part of a value. Possessive, and a key
+     * can start only at the start of its run, so a run is read once from each start.
+     */
+    private static final Pattern ENCODED_FORM_KEY = Pattern.compile("(?:(?<![A-Za-z0-9\u212A_%-])|(?<=\\\\[nrtbf]))"
+            + "((?:[A-Za-z\u212A_-]++|%[0-9A-Fa-f]{2})++)=");
+
+    /** The value of a form secret, as {@link #FORM_SECRET} reads it after the equals sign. */
+    private static final Pattern FORM_VALUE = Pattern.compile("(?:[^&\\s\"\\\\]++|" + BACKSLASH.repeat(2) + "|"
+            + BACKSLASH + "(?![nrtbf\"]))*+");
+
+    /** U+017F LATIN SMALL LETTER LONG S, which Unicode case folding reads as {@code s}. */
+    static final char LONG_S = '\u017F';
+
+    /**
+     * {@link #FORM_SECRET_KEYS} with each {@code s} also as {@link #LONG_S}: a key in prose is read as the replay check
+     * reads one, with Unicode case folding, under which the long s and {@link #KELVIN} are the only characters other
+     * than ASCII letters that fold to a letter of a name. The fold is spelled out for these names only; every other
+     * pattern keeps the ASCII-only case-insensitive match, as the check's do.
+     */
+    private static final String PROSE_SECRET_KEYS = "[_-]*+(?:" + SECRET_FIELDS.stream()
+            .map(name -> lowerCasedTo(String.join("[_-]*+", name.split(""))).replace("s", "[s" + LONG_S + "]"))
+            .collect(Collectors.joining("|")) + ")[_-]*+";
+
+    /**
+     * A secret field name used as a key in prose, YAML-style ({@code client_secret: value}) or between single quotes
+     * ({@code 'client_secret': 'value'}), with no JSON quoting: an optional single quote (group 1), the name as
+     * {@link #PROSE_SECRET_KEYS} reads one (group 2), the same quote, any of {@link #SEPARATOR_CHARACTERS} and the colon,
+     * and the separator class characters after it but a carriage return or line feed (group 3); its value follows, to
+     * {@link #proseValueEnd}. The key starts where a word does, and not inside a longer name. A name between double
+     * quotes is a JSON member's ({@link #JSON_FIELD}).
+     */
+    private static final Pattern PROSE_KEY = Pattern.compile("(?i)(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\\\[nrtbf]))('?+)("
+            + PROSE_SECRET_KEYS + ")\\1" + KEY_SPACE + ":([" + SEPARATOR_CHARACTERS + "&&[^\\r\\n]]*+)");
+
+    /** A run of spaces and tabs, where the words of a value in prose split. */
+    private static final Pattern SPACES = Pattern.compile("[ \\t]++");
+
+    /** What stands between the strings of JSON: brackets, commas, colons and whitespace. */
+    private static final Pattern JSON_PUNCTUATION = Pattern.compile("[\\]}\\[{,:\\s]*+");
+
+    /**
+     * The mask, alone or between a pair of quotes, before the end or a terminator (any of {@link #SEPARATOR_CHARACTERS},
+     * a quote, a comma, a semicolon, a closing bracket or a backslash): a prose key's value that is already masked. Only
+     * the match itself is the masked value; what follows it is read again.
+     */
+    private static final Pattern QUOTED_MASK = Pattern.compile("([\"']?+)" + Pattern.quote(MASK)
+            + "\\1(?=\\z|[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\])");
+
+    /**
      * Every pattern of the text rules that reads a member, key or header name, for the tests that pin how its work grows
      * with the length of a name.
      */
     static final List<Pattern> NAME_PATTERNS = List.of(JSON_FIELD, EMBEDDED_JSON_FIELD, JSON_FIELD_STRUCTURE,
-            EMBEDDED_JSON_FIELD_STRUCTURE, FIELD_NAME, EMBEDDED_FIELD_NAME, HEADER_LINE, ESCAPED_HEADER_LINE, FORM_SECRET);
+            EMBEDDED_JSON_FIELD_STRUCTURE, FIELD_NAME, EMBEDDED_FIELD_NAME, HEADER_LINE, ESCAPED_HEADER_LINE, FORM_SECRET,
+            ENCODED_FORM_KEY, PROSE_KEY);
 
     private Redactor() {
     }
@@ -407,12 +549,14 @@ public final class Redactor {
     private static final Pattern PRIVATE_KEY_FOOTER = Pattern.compile("-----END ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----");
 
     /**
-     * The number of places in {@code text} where a private key header ({@link #PRIVATE_KEY_HEADER}) starts, counted at
+     * The number of places in {@code spelled} where a private key header ({@link #PRIVATE_KEY_HEADER}, in any letter case:
+     * {@link #armorInCapitals}) starts, counted at
      * every {@code -----BEGIN } however the headers overlap, so a header whose closing dashes open another is counted
      * too (#389). Linear in the text: the label after each start is a run of label characters, and no two runs share
      * a character.
      */
-    static int privateKeyHeaderStarts(String text) {
+    static int privateKeyHeaderStarts(String spelled) {
+        String text = armorInCapitals(spelled);
         int count = 0;
         Matcher header = PRIVATE_KEY_HEADER.matcher(text);
         for (int at = text.indexOf(ARMOR_BEGIN); at >= 0; at = text.indexOf(ARMOR_BEGIN, at + 1)) {
@@ -424,8 +568,9 @@ public final class Redactor {
     }
 
     /**
-     * Whether a string in {@code text} opens a private key block it does not close: the one open-key predicate of the
-     * structural path and its entry check (#389). {@code text} is read in pieces split at each quote, and a private key
+     * Whether a string in {@code spelled} opens a private key block it does not close: the one open-key predicate of the
+     * structural path and its entry check (#389), its armor read in any letter case ({@link #armorInCapitals}) as
+     * {@code text}. {@code text} is read in pieces split at each quote, and a private key
      * header ({@link #PRIVATE_KEY_HEADER}) is open unless a footer of its own label ({@link #PRIVATE_KEY_FOOTER}) comes
      * after it in the same piece. Headers are found at every {@code -----BEGIN }, however they overlap, so a header
      * whose closing dashes open another is not hidden by the one before it.
@@ -439,7 +584,8 @@ public final class Redactor {
      * <p>Linear in the text: each piece that holds a header is read once for its footers and once for its headers, and
      * pieces that hold none are only skipped.
      */
-    static boolean opensAnUnterminatedKey(String text) {
+    static boolean opensAnUnterminatedKey(String spelled) {
+        String text = armorInCapitals(spelled);
         if (!text.contains(ARMOR_BEGIN)) {
             return false;
         }
@@ -490,10 +636,64 @@ public final class Redactor {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        return withTokenChecks(text.length(), () -> redactWhole(text));
+        return inPasses(() -> withTokenChecks(text.length(), () -> redactWhole(text)),
+                out -> withTokenChecks(out.length(), () -> redactWhole(out)), () -> maskedWhole(text));
     }
 
-    /** {@link #redact(String)} of a non-empty text, inside the claim checks of the outermost call. */
+    /**
+     * One reading of a whole text or tree ({@link #inPasses}). It is apart from {@link TokenChecks}, whose budget and memo
+     * each pass, and each string of a tree, has its own of.
+     */
+    private static final class Pass {
+        /** Whether each signature is masked to its end, past its {@link #TOKEN_RUN}: the second pass. */
+        private final boolean toTheEnd;
+        /** Whether a signature runs on past its run, in any string, decoding or claim this pass read. */
+        private boolean runsOn;
+        /**
+         * Whether, in a text with such a signature, a token's mask covers a secret key in its run: the second pass could
+         * mask that key's separator.
+         */
+        private boolean coversAKey;
+
+        private Pass(boolean toTheEnd) {
+            this.toTheEnd = toTheEnd;
+        }
+    }
+
+    /**
+     * Redacts a whole text or tree, and masks each JWT signature past its run, as far as {@link #SIGNATURE_TAIL} reads
+     * it. {@code first} runs every rule and every
+     * check over the whole of it with each signature read only to the end of its {@link #TOKEN_RUN}. Only if a signature
+     * runs on past that does {@code second} then read what {@code first} left, never the text as it came, and mask the
+     * rest. What a signature runs over may be what shows that a value elsewhere is secret: a name that ends one string
+     * and whose value is the next, or a name that repeats. By then every such value is masked, so the wider mask keeps
+     * nothing that the narrower one does not. The result is {@code mask} if a text with such a signature has a
+     * secret key covered by a token's mask: the first pass left only the key's separator, and the second could take that.
+     *
+     * <p>A call from inside a pass, such as a token's claims read as a text, is one reading in that pass.
+     */
+    static <T> T inPasses(Supplier<T> first, UnaryOperator<T> second, Supplier<T> mask) {
+        if (PASS.get() != null) {
+            return first.get();
+        }
+        try {
+            Pass inRuns = new Pass(false);
+            PASS.set(inRuns);
+            T out = first.get();
+            if (!inRuns.runsOn) {
+                return out;
+            }
+            if (inRuns.coversAKey) {
+                return mask.get();
+            }
+            PASS.set(new Pass(true));
+            return second.apply(out);
+        } finally {
+            PASS.remove();
+        }
+    }
+
+    /** {@link #redact(String)} of a non-empty text in one pass, inside the claim checks of the outermost call. */
     private static String redactWhole(String text) {
         try {
             if (JsonRedaction.hidesAKey(text, 0)) {
@@ -504,7 +704,7 @@ public final class Redactor {
             String out = redactAt(text, 0);
             // Settled (#377 stage 2): no decoding of the output's escapes may hold anything the text rules mask. Each
             // level reads its own strings; this reads them across their quotes, as the text rules once read every text.
-            return ProseRedaction.settled(out, false) ? out : maskedWhole(text);
+            return ProseRedaction.settled(out, false, ProseKeys.STRING_ENDS) ? out : maskedWhole(text);
         } catch (RuntimeException | StackOverflowError failed) {
             // Fail closed (#377): nothing of a text the structural path could not finish is kept.
             return maskedWhole(text);
@@ -549,7 +749,40 @@ public final class Redactor {
      * every JWK private member name in it a secret one ({@link ProseRedaction#settled}).
      */
     static String textRules(String given, List<DiscoveryRead> reads, boolean jwkContext) {
-        return textRules(given, reads, jwkContext, null);
+        return textRules(given, reads, jwkContext, null, ProseKeys.READ);
+    }
+
+    /**
+     * The text rules on {@code head}, the text before a JSON-looking start that does not read, whose cut the structural
+     * path masks to the end ({@link ProseRedaction}): a prose key's value reads on into that mask
+     * ({@link ProseKeys#READ_TO_CUT}).
+     */
+    static String redactBeforeCut(String head) {
+        return textRules(head, null, true, null, ProseKeys.READ_TO_CUT);
+    }
+
+    /**
+     * How a reading of a text judges the secret keys in its prose ({@link #PROSE_KEY}). Each such key is judged by the
+     * reading that owns its value: that of the text it is prose of, as spelled and at every decoding of its escapes, where each
+     * JSON value judged on the tree is held out. The span held out is carried into every decoding as its placeholder,
+     * which holds no escape, so no decoding moves it, reads into it or has to find it again; a value that was not held
+     * out, for whatever reason, is still prose there, and its keys are judged with it.
+     */
+    enum ProseKeys {
+        /** Judged: the text is prose, the values judged on the tree held out, or a text nothing in which was judged yet. */
+        READ,
+        /**
+         * Judged, the text being the head of one the structural path cuts and masks from there on: the cut's mask is read
+         * as what follows the text, so a value or masked tail that runs into it becomes one mask with it.
+         */
+        READ_TO_CUT,
+        /**
+         * Judged only for a key with no value in its own string: the text is an output with its JSON values in it, and a key
+         * that has a value was judged where it stands, in the prose around the values or in its own string. One that ends
+         * its string, with nothing but blank after its colon, has none there, so what stands beside the string is judged
+         * instead ({@link #judgeKeysThatEndAString}).
+         */
+        STRING_ENDS
     }
 
     /**
@@ -628,19 +861,47 @@ public final class Redactor {
      * Whether the text rules meet a sensitive value ({@link #meets}) in {@code decoding}, the decoding of one level of
      * the JSON escapes in {@code above} ({@link JsonRedaction#unescaped(String)}).
      */
-    static boolean meetsInDecoding(String above, String decoding, boolean jwkContext) {
+    static boolean meetsInDecoding(String above, String decoding, boolean jwkContext, ProseKeys proseKeys) {
         Above level = new Above(above);
-        return meets(decoding.length(), () -> textRules(decoding, null, jwkContext, level));
+        return meets(decoding.length(), () -> textRules(decoding, null, jwkContext, level, proseKeys));
     }
 
-    private static String textRules(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
+    private static String textRules(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above,
+            ProseKeys proseKeys) {
         if (given == null || given.isEmpty()) {
             return given;
         }
-        return withTokenChecks(given.length(), () -> textRulesIn(given, reads, jwkContext, above));
+        return withTokenChecks(given.length(), () -> textRulesIn(given, reads, jwkContext, above, proseKeys));
     }
 
-    private static String textRulesIn(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
+    /**
+     * The text rules, in the pass this call is part of ({@link #inPasses}). In the first, or outside one, each signature
+     * is masked to the end of its {@link #TOKEN_RUN} ({@link #rulesInRuns}). In the second, {@code given} is what the
+     * first left, or a decoding of it: the rest of each signature is masked first ({@link #signaturesThatRunOn}), and the
+     * rules read what that leaves, as a key may start right behind the wider mask. If that mask would cover a secret key,
+     * or the start of a token that only a decoding shows, the text is the mask (fail closed): the replay check tells by
+     * the key what stands behind its value, and only a token's header tells that a signature stands behind its last dot.
+     */
+    private static String textRulesIn(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above,
+            ProseKeys proseKeys) {
+        Pass pass = PASS.get();
+        if (pass == null || !pass.toTheEnd) {
+            return rulesInRuns(given, reads, jwkContext, above, proseKeys);
+        }
+        List<Mask> signatures = signaturesThatRunOn(given);
+        if (signatures.isEmpty()) {
+            return rulesInRuns(given, reads, jwkContext, above, proseKeys);
+        }
+        return holdsAKey(given, signatures) || holdsAnEscapedTokenStart(given, signatures) ? maskedWhole(given)
+                : rulesInRuns(applyMasks(given, signatures), reads, jwkContext, above, proseKeys);
+    }
+
+    /**
+     * Every text rule in order, each signature read only to the end of its {@link #TOKEN_RUN}. Notes in the pass, if there
+     * is one, whether a signature runs on past it, and if one does, whether a token's mask covers a secret key.
+     */
+    private static String rulesInRuns(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above,
+            ProseKeys proseKeys) {
         // Fail closed on the text as it came (#406 decisions, stage 2): a secret name whose value is not already a form
         // the rules write, at a strict value end, masks from its colon to the end before any rule rewrites that value.
         // Judged after a rewrite, an early-closing value the field rules had just masked would pass, and the bytes after
@@ -663,7 +924,13 @@ public final class Redactor {
             out = applyMasks(out, jwkMasks(out, discovery));
         }
         out = maskSchemeCredentials(out);
-        out = maskTokens(out);
+        Tokens tokens = readTokens(out);
+        Pass pass = PASS.get();
+        if (pass != null && !tokens.masks().equals(tokens.inRuns())) {
+            pass.runsOn = true;
+            pass.coversAKey |= holdsAKey(out, tokens.inRuns());
+        }
+        out = applyMasks(out, tokens.inRuns());
         // A JWK's private members in a fragment no object bounds (#377 stage 2): the text rules see no JSON value, so
         // any kty name in the text makes every private member name a secret one.
         boolean jwk = jwkContext && (KTY_NAME.matcher(out).find() || EMBEDDED_KTY_NAME.matcher(out).find());
@@ -679,6 +946,7 @@ public final class Redactor {
             wrote(m.group().substring(m.end(1) - m.start() + 1), MASK);
             return Matcher.quoteReplacement(m.group(1) + "=" + MASK);
         });
+        out = maskEncodedFormSecrets(out);
         if (above == null) {
             out = HEADER_LINE.matcher(out).replaceAll(Redactor::maskHeaderLine);
         } else {
@@ -688,7 +956,275 @@ public final class Redactor {
             out = HEADER_LINE.matcher(out).replaceAll(Redactor::rewriteHeaderLine);
         }
         out = maskEscapedHeaderLines(out);
+        if (above == null) {
+            out = maskProseKeys(out, proseKeys);
+        } else {
+            // In a decoding only what is reported counts, and the keys are judged on the decoding as given: the rewrite of
+            // a header line above reports nothing, and could cover a key.
+            maskProseKeys(given, proseKeys);
+        }
         return maskUnreadSecretNames(out, jwk);
+    }
+
+    /**
+     * Masks the value of every form or query key {@link #ENCODED_FORM_KEY} finds whose escapes spell a secret field name
+     * under any reading of their bytes ({@link #spellsSecretField}), keeping the key as spelled ({@code client%5Fsecret=[REDACTED]}). A key with no escape is
+     * {@link #FORM_SECRET}'s. A key that spells no secret name is read again from its next character, where a key after a
+     * JSON escape may start.
+     */
+    private static String maskEncodedFormSecrets(String text) {
+        if (text.indexOf('%') < 0) {
+            return text;
+        }
+        Matcher key = ENCODED_FORM_KEY.matcher(text);
+        Matcher value = FORM_VALUE.matcher(text);
+        StringBuilder out = null;
+        int copied = 0;
+        int from = 0;
+        while (from < text.length() && key.find(from)) {
+            String spelled = key.group(1);
+            if (spelled.indexOf('%') < 0 || !spellsSecretField(spelled)) {
+                from = key.start() + 1;
+                continue;
+            }
+            value.region(key.end(), text.length()).lookingAt();
+            wrote(value.group(), MASK);
+            out = out == null ? new StringBuilder(text.length()) : out;
+            out.append(text, copied, key.end()).append(MASK);
+            copied = value.end();
+            from = copied;
+        }
+        return out == null ? text : out.append(text, copied, text.length()).toString();
+    }
+
+    /** The terminators that may follow a masked value ({@link #QUOTED_MASK}), and separators, in a run. */
+    private static final Pattern MASK_TERMINATORS = Pattern.compile("[" + SEPARATOR_CHARACTERS + "\"',;)\\]}\\\\]*+");
+
+    /** {@link #maskProseKeys(String)} of {@code text} as {@code proseKeys} says. */
+    private static String maskProseKeys(String text, ProseKeys proseKeys) {
+        return switch (proseKeys) {
+            case STRING_ENDS -> {
+                judgeKeysThatEndAString(text);
+                yield text;
+            }
+            case READ -> maskProseKeys(text);
+            case READ_TO_CUT -> {
+                // The result always ends with a mask, the cut's own or that of a value that ran into it: the structural
+                // path writes it.
+                String read = maskProseKeys(text + MASK);
+                yield read.substring(0, read.length() - MASK.length());
+            }
+        };
+    }
+
+    /**
+     * Masks the value of every secret key in prose {@link #PROSE_KEY} finds: the key, its colon and the spaces after it
+     * are kept, and its value, to {@link #proseValueEnd}, is the mask. A value that is blank or prose is kept: every word
+     * in it one {@link #PROSE_WORD} reads, as after a scheme ({@code client_secret: see the docs}). A value that is
+     * already the mask ({@link #QUOTED_MASK}) is read to the end of the mask; what follows it, to {@link #proseValueEnd}
+     * or the next secret key, is judged as a value is after the mask's terminators, and masked with the value unless it
+     * is blank or prose, so another key on the line is judged on its own. Each part of the text is read once.
+     */
+    private static String maskProseKeys(String text) {
+        Matcher key = PROSE_KEY.matcher(text);
+        Matcher mask = QUOTED_MASK.matcher(text);
+        Matcher terminators = MASK_TERMINATORS.matcher(text);
+        StringBuilder out = null;
+        int copied = 0;
+        boolean found = key.find();
+        while (found) {
+            int at = key.end();
+            int masked;
+            if (mask.region(at, text.length()).lookingAt()) {
+                int tail = mask.end();
+                found = key.find(tail);
+                int stop = proseValueEnd(text, tail, found ? key.start() : text.length());
+                terminators.region(tail, stop).lookingAt();
+                String words = withoutTrailingSpaces(text.substring(terminators.end(), stop));
+                if (keepsWords(words)) {
+                    continue;
+                }
+                masked = terminators.end() + words.length();
+                if (found && masked == key.start()) {
+                    // The mask would join the next key's name and read as part of its own value: the rest of the line
+                    // is masked with the value, keys on it included.
+                    masked = proseValueEnd(text, tail, text.length());
+                    while (masked > terminators.end()
+                            && (text.charAt(masked - 1) == ' ' || text.charAt(masked - 1) == '\t')) {
+                        masked--;
+                    }
+                    found = key.find(masked);
+                }
+            } else {
+                masked = proseValueEnd(text, at, text.length());
+                found = masked < text.length() && key.find(masked);
+                if (keepsWords(withoutTrailingSpaces(text.substring(at, masked)))) {
+                    continue;
+                }
+            }
+            wrote(text.substring(at, masked), MASK);
+            out = out == null ? new StringBuilder(text.length()) : out;
+            out.append(text, copied, at).append(MASK);
+            copied = masked;
+        }
+        return out == null ? text : out.append(text, copied, text.length()).toString();
+    }
+
+    /**
+     * Reports ({@link #met}) each secret key in prose that ends its string in {@code text}, a decoding of an output with its
+     * JSON values in it, and beside whose string something other than JSON's own punctuation, prose or a mask stands: a
+     * number, {@code true}, or text behind the JSON value. This says nothing about where a value ends: the key has none in
+     * its own string, so no quote ends one. A quote right behind the key and its blanks is the end of the key's string, as a
+     * value that opens with a quote was masked where it stands unless it is the quoted mask. It reads what stands beside
+     * that string, to {@link #proseValueEnd}.
+     */
+    private static void judgeKeysThatEndAString(String text) {
+        Matcher key = PROSE_KEY.matcher(text);
+        while (key.find()) {
+            int end = key.end();
+            if (end == text.length() || text.charAt(end) != '"' || text.startsWith(MASK, end + 1)) {
+                continue;
+            }
+            int next = text.indexOf('"', end + 1);
+            String beside = text.substring(end + 1, proseValueEnd(text, end + 1, next < 0 ? text.length() : next));
+            if (!JSON_PUNCTUATION.matcher(beside).matches() && !keepsWords(withoutTrailingSpaces(beside))) {
+                met();
+                return;
+            }
+        }
+    }
+
+    /**
+     * Where a prose key's value ends, and where what follows its mask ends if it is already masked: the one definition of
+     * both, for every reading of a prose key ({@link ProseKeys}), and the same as {@code proseValueEnd} in the replay check
+     * (replay/test/invariants.mjs). Read from {@code from}, the start of the value or the end of its mask, up to
+     * {@code limit}, the end of the text or the next secret key, it ends at a line break or at a backslash that starts a
+     * JSON {@code \n} or {@code \r} escape (the last of an odd run of them), as {@link #HEADER_LINE} ends a value.
+     *
+     * <p>A quote ends nothing, in any reading: in prose it closes no string, whatever follows it, and a string of JSON that
+     * was read is judged on its own, where its end is the end of the text.
+     */
+    static int proseValueEnd(String text, int from, int limit) {
+        int at = from;
+        while (at < limit) {
+            char c = text.charAt(at);
+            if (c == '\n' || c == '\r') {
+                return at;
+            }
+            if (c == '\\') {
+                int run = at;
+                while (run < text.length() && text.charAt(run) == '\\') {
+                    run++;
+                }
+                if ((run - at) % 2 == 1 && run < text.length() && (text.charAt(run) == 'n' || text.charAt(run) == 'r')) {
+                    return Math.min(run - 1, limit);
+                }
+                at = Math.min(run, limit);
+                continue;
+            }
+            at++;
+        }
+        return limit;
+    }
+
+    /** {@code words} without the spaces and tabs that end it. */
+    private static String withoutTrailingSpaces(String words) {
+        int end = words.length();
+        while (end > 0 && (words.charAt(end - 1) == ' ' || words.charAt(end - 1) == '\t')) {
+            end--;
+        }
+        return words.substring(0, end);
+    }
+
+    /** Whether {@code words} is blank or prose: every word in it one {@link #PROSE_WORD} reads. */
+    private static boolean keepsWords(String words) {
+        return words.isEmpty() || SPACES.splitAsStream(words).allMatch(word -> PROSE_WORD.matcher(word).matches());
+    }
+
+    /** How {@link #percentDecoded} reads bytes that are no UTF-8. */
+    enum Malformed {
+        /** Each such byte is the character of its value. */
+        BYTES,
+        /** Such bytes spell nothing. */
+        DROPPED,
+        /**
+         * A sequence that is well formed but not allowed (an overlong spelling, a surrogate) is the character it spells;
+         * any other such byte spells nothing.
+         */
+        LENIENT
+    }
+
+    /** The lowest code point a UTF-8 sequence with this many following bytes may spell. */
+    private static final int[] LOWEST_CODE_POINT = {0, 0x80, 0x800, 0x10000};
+
+    /**
+     * Whether a form key spelled with percent escapes spells a secret field name ({@link #isSecretField}) under any
+     * reading of its bytes that are no UTF-8 ({@link Malformed}). Fail closed: a decoder may read such bytes any of
+     * these ways, so a key one of them makes a secret name is one.
+     */
+    static boolean spellsSecretField(String key) {
+        for (Malformed reading : Malformed.values()) {
+            if (isSecretField(percentDecoded(key, reading))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The text a form key spells: every character but an escape is itself, and each run of percent escapes is the
+     * UTF-8 its bytes spell, each sequence in it decoded on its own and bytes that are no UTF-8 read as {@code malformed}
+     * says. {@link #ENCODED_FORM_KEY} matched the key, so each escape has its two hex digits.
+     */
+    static String percentDecoded(String key, Malformed malformed) {
+        StringBuilder out = new StringBuilder(key.length());
+        int[] bytes = new int[key.length() / 3];
+        int i = 0;
+        while (i < key.length()) {
+            if (key.charAt(i) != '%') {
+                out.append(key.charAt(i++));
+                continue;
+            }
+            int count = 0;
+            for (; i < key.length() && key.charAt(i) == '%'; i += 3) {
+                bytes[count++] = Integer.parseInt(key, i + 1, i + 3, 16);
+            }
+            decodeRun(bytes, count, malformed, out);
+        }
+        return out.toString();
+    }
+
+    private static void decodeRun(int[] bytes, int count, Malformed malformed, StringBuilder out) {
+        for (int i = 0; i < count; ) {
+            int lead = bytes[i];
+            if (lead < 0x80) {
+                out.append((char) lead);
+                i++;
+                continue;
+            }
+            int more = lead >= 0xC0 && lead <= 0xDF ? 1 : lead >= 0xE0 && lead <= 0xEF ? 2
+                    : lead >= 0xF0 && lead <= 0xF7 ? 3 : -1;
+            int point = more < 0 ? -1 : lead & (0x3F >> more);
+            for (int k = 1; k <= more && point >= 0; k++) {
+                point = i + k < count && (bytes[i + k] & 0xC0) == 0x80 ? (point << 6) | (bytes[i + k] & 0x3F) : -1;
+            }
+            int length = point < 0 ? 1 : more + 1;
+            boolean surrogate = point >= 0xD800 && point <= 0xDFFF;
+            if (point >= 0 && point >= LOWEST_CODE_POINT[more] && point <= Character.MAX_CODE_POINT && !surrogate) {
+                out.appendCodePoint(point);
+            } else if (malformed == Malformed.BYTES) {
+                for (int k = i; k < i + length; k++) {
+                    out.append((char) bytes[k]);
+                }
+            } else if (malformed == Malformed.LENIENT && point >= 0 && point <= Character.MAX_CODE_POINT) {
+                if (surrogate) {
+                    out.append((char) point);
+                } else {
+                    out.appendCodePoint(point);
+                }
+            }
+            i += length;
+        }
     }
 
     /**
@@ -706,18 +1242,26 @@ public final class Redactor {
     }
 
     /**
-     * Every token in {@code text} redacted: each {@link #TOKEN_RUN} is read from its first {@code eyJ} at a word start,
-     * token by token ({@link #maskToken}), whatever follows the run.
+     * The masks of a text's tokens ({@link #readTokens}), and the same masks with each signature read only to the end of
+     * its {@link #TOKEN_RUN}.
      */
-    private static String maskTokens(String text) {
+    private record Tokens(List<Mask> masks, List<Mask> inRuns) {
+    }
+
+    /**
+     * The masks of every token in {@code text}: each {@link #TOKEN_RUN} is read from its first {@code eyJ} at a word
+     * start, token by token ({@link #readToken}), whatever follows the run. The runs are read one after another whatever
+     * the signatures in them run over, so a token that starts behind or inside what a signature runs over is still found,
+     * and the masks that overlap become one ({@link #applyMasks}).
+     */
+    private static Tokens readTokens(String text) {
+        Tokens tokens = new Tokens(new ArrayList<>(), new ArrayList<>());
         int eyj = text.indexOf("eyJ");
         if (eyj < 0) {
-            return text;
+            return tokens;
         }
         Matcher run = TOKEN_RUN.matcher(text);
         Matcher header = JWT_HEADER.matcher(text).useTransparentBounds(true);
-        StringBuilder out = new StringBuilder(text.length());
-        int copied = 0;
         while (eyj >= 0 && run.find()) {
             int at = run.start();
             int end = run.end();
@@ -725,45 +1269,115 @@ public final class Redactor {
                 eyj = text.indexOf("eyJ", at);
             }
             while (eyj >= 0 && eyj < end && at < end && header.region(at, end).find()) {
-                out.append(text, copied, header.start());
-                at = maskToken(text, header.start(), end, out);
-                copied = at;
+                at = readToken(text, header.start(), end, tokens);
                 eyj = text.indexOf("eyJ", at);
             }
         }
-        return copied == 0 ? text : out.append(text, copied, text.length()).toString();
+        return tokens;
     }
 
     /**
-     * Appends to {@code out} the token at {@code from}, an {@code eyJ} in a run that ends at {@code end}, redacted, and
-     * returns where it stops (#406 option A and owner cards). The header runs to the first dot and the payload to the
-     * second dot or the end of the run. If either is secret-bearing ({@link #secretBearing}) the rest of the run is the
-     * mask. Otherwise both are kept and a signature right after the second dot is the mask, and the run is read on after
-     * it for another token; with no signature the run is read on from the payload, as the JWT rule did before #310.
+     * The masks of what a signature runs over past its run ({@link #SIGNATURE_TAIL}) in {@code text}, what the first pass
+     * left. Where a token was masked whole nothing tells its mask from another, so what reads as the rest of a signature
+     * right behind any mask is masked with it (fail closed).
      */
-    private static int maskToken(String text, int from, int end, StringBuilder out) {
-        int first = text.indexOf('.', from);
-        first = first < 0 || first >= end ? end : first;
-        int second = first == end ? end : text.indexOf('.', first + 1);
-        second = second < 0 || second >= end ? end : second;
+    private static List<Mask> signaturesThatRunOn(String text) {
+        List<Mask> masks = readTokens(text).masks();
+        for (int at = text.indexOf(MASK); at >= 0; at = text.indexOf(MASK, at + MASK.length())) {
+            int end = endOfSignature(text, at + MASK.length());
+            if (end > at + MASK.length()) {
+                masks.add(new Mask(at, end, MASK));
+            }
+        }
+        return masks;
+    }
+
+    /**
+     * Whether any of {@code masks} covers a token start right behind an escaped signature symbol in {@code text}
+     * ({@link #ESCAPED_TOKEN_START}). {@link #readTokens} finds no token there, so its signature has no mask of its own.
+     */
+    private static boolean holdsAnEscapedTokenStart(String text, List<Mask> masks) {
+        BitSet covered = new BitSet(text.length());
+        masks.forEach(mask -> covered.set(mask.start(), mask.end()));
+        Matcher token = ESCAPED_TOKEN_START.matcher(text);
+        while (token.find()) {
+            if (covered.get(token.end() - 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether any of {@code masks} covers a character of a secret form or prose key in {@code text}, its separator included. */
+    private static boolean holdsAKey(String text, List<Mask> masks) {
+        BitSet covered = new BitSet(text.length());
+        masks.forEach(mask -> covered.set(mask.start(), mask.end()));
+        for (Pattern keys : List.of(FORM_SECRET, PROSE_KEY, ENCODED_FORM_KEY)) {
+            Matcher key = keys.matcher(text);
+            int name = keys == PROSE_KEY ? 2 : 1;
+            int from = 0;
+            while (from < text.length() && key.find(from)) {
+                if (keys == ENCODED_FORM_KEY && !spellsSecretField(key.group(name))) {
+                    // Read again from the next character, as maskEncodedFormSecrets does.
+                    from = key.start() + 1;
+                    continue;
+                }
+                // To the key's end only: a search on to the next mask would read the rest of the text for every key.
+                for (int at = key.start(name); at <= key.end(name); at++) {
+                    if (covered.get(at)) {
+                        return true;
+                    }
+                }
+                from = key.end();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads the token at {@code from}, an {@code eyJ} in a run that ends at {@code end}, and returns where the run is
+     * read on (#406 option A and owner cards). The header runs to the first dot and the payload to the second dot or the
+     * end of the run. If either is secret-bearing ({@link #secretBearing}) the rest of the run is masked, with the rest
+     * of the signature behind it if the token has a second dot. Otherwise both are kept and the signature right after
+     * the second dot is masked ({@link #endOfSignature}), and the run is read on after it for another token; with no
+     * signature the run is read on from the payload, as the JWT rule did before #310. Adds its mask, and the part of it
+     * inside the run, if any, to {@code tokens}.
+     */
+    private static int readToken(String text, int from, int end, Tokens tokens) {
+        // Each search stops at the run's end: past it, every token start with no dot would read the rest of the text.
+        int first = text.indexOf('.', from, end);
+        first = first < 0 ? end : first;
+        int second = first == end ? end : text.indexOf('.', first + 1, end);
+        second = second < 0 ? end : second;
         if (secretBearing(text.substring(from, first)) || (first < end && secretBearing(text.substring(first + 1, second)))) {
-            met();
-            out.append(MASK);
+            tokens.masks().add(new Mask(from, second == end ? end : endOfSignature(text, end), MASK));
+            tokens.inRuns().add(new Mask(from, end, MASK));
             return end;
         }
-        int signature = second == end ? end : second + 1;
-        while (signature < end && text.charAt(signature) != '.') {
-            signature++;
+        // No signature: the token is kept, and the run is read on from its payload, which may start a token itself.
+        int payload = first == end ? end : first + 1;
+        if (second == end) {
+            return payload;
         }
-        if (signature == second + 1 || second == end) {
-            // No signature: the token is kept, and the run is read on from its payload, which may start a token itself.
-            int next = first == end ? end : first + 1;
-            out.append(text, from, next);
-            return next;
+        int inRun = second + 1;
+        while (inRun < end && text.charAt(inRun) != '.') {
+            inRun++;
         }
-        met();
-        out.append(text, from, second + 1).append(MASK);
-        return signature;
+        int signature = inRun == end ? endOfSignature(text, end) : inRun;
+        if (signature > second + 1) {
+            tokens.masks().add(new Mask(second + 1, signature, MASK));
+        }
+        if (inRun == second + 1) {
+            return payload;
+        }
+        tokens.inRuns().add(new Mask(second + 1, inRun, MASK));
+        return inRun;
+    }
+
+    /** Where the signature that runs to {@code end}, the end of its run, ends ({@link #SIGNATURE_TAIL}). */
+    private static int endOfSignature(String text, int end) {
+        Matcher tail = SIGNATURE_TAIL.matcher(text).region(end, text.length());
+        return tail.lookingAt() ? tail.end() : end;
     }
 
     /**
@@ -790,7 +1404,7 @@ public final class Redactor {
      * Runs {@code rules} inside the claim checks of the outermost call, opening them, sized by {@code length}, if this is
      * the outermost call.
      */
-    static <T> T withTokenChecks(int length, java.util.function.Supplier<T> rules) {
+    static <T> T withTokenChecks(int length, Supplier<T> rules) {
         if (TOKEN_CHECKS.get() != null) {
             return rules.get();
         }
@@ -1584,12 +2198,15 @@ public final class Redactor {
     }
 
     /**
-     * Every PEM block and PGP private key block in the text, as masks on it: a terminated block is masked whole, its
+     * Every PEM block and PGP private key block in {@code given}, its armor read in any letter case ({@link #armorInCapitals}),
+     * as masks on it: a terminated block is masked whole, its
      * armor header and footer too (#377: the replay scanner reads any armor header in the Redactor's output as a leak);
      * an unterminated private key header is masked to the end of the text, unless it is in a terminated block or already
      * masked; and any other armor header is masked itself, so no header is left in the output.
      */
-    private static List<Mask> pemMasks(String text) {
+    private static List<Mask> pemMasks(String given) {
+        // Found in the text with its armor in capitals: the same indices as the text's, where the masks go.
+        String text = armorInCapitals(given);
         List<Mask> masks = new ArrayList<>();
         List<int[]> blocks = keyBlocks(text);
         for (int[] block : blocks) {
@@ -2005,9 +2622,10 @@ public final class Redactor {
     /**
      * Returns an unmodifiable copy of {@code headers} (iteration order kept) in
      * which credential headers are masked and every other value is passed through
-     * {@link #redact(String)}. For {@code Authorization}-style headers the scheme
-     * is kept ({@code Bearer [REDACTED]}) so diagnostics can still tell which
-     * scheme was sent.
+     * {@link #redact(String)}. For {@code Authorization}-style headers a listed scheme
+     * ({@link #AUTH_SCHEMES}) is kept ({@code Bearer [REDACTED]}) so diagnostics can still tell which
+     * scheme was sent; any other first word may be the credential itself, and the value is masked whole,
+     * as in a tree or a header line ({@link #masked}).
      */
     public static Map<String, List<String>> redactHeaders(Map<String, List<String>> headers) {
         if (headers == null || headers.isEmpty()) {
@@ -2061,14 +2679,6 @@ public final class Redactor {
         if (!isSensitiveHeader(name)) {
             return redact(value);
         }
-        String lower = name.toLowerCase(Locale.ROOT);
-        if (lower.equals("authorization") || lower.equals("proxy-authorization")) {
-            String trimmed = value.strip();
-            int space = trimmed.indexOf(' ');
-            if (space > 0) {
-                return trimmed.substring(0, space) + " " + MASK;
-            }
-        }
-        return MASK;
+        return masked(name, value.strip());
     }
 }

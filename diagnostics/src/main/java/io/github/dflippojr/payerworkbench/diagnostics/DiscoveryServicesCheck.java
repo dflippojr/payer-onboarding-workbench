@@ -34,8 +34,9 @@ public final class DiscoveryServicesCheck implements DiagnosticCheck {
     private static final Pattern URL_SAFE_ID = Pattern.compile("[A-Za-z0-9._~-]+");
 
     /**
-     * What the redactor leaves of a JWT-shaped value; the part it masked was URL-safe. Each run of token characters
-     * is tried once, from its start, because an id can be megabytes of {@code eyJ} with no dots.
+     * What the redactor leaves of a JWT-shaped value. The part it masked may have held {@code +}, {@code /} or
+     * {@code =}, which are not URL-safe; the run judges that on the id as the payer sent it. Each run of token
+     * characters is tried once, from its start, because an id can be megabytes of {@code eyJ} with no dots.
      */
     private static final Pattern MASKED_JWT = Pattern.compile(
             "(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?\\beyJ)[A-Za-z0-9_-]++\\.[A-Za-z0-9_-]*+\\." + Pattern.quote(Redactor.MASK));
@@ -83,6 +84,11 @@ public final class DiscoveryServicesCheck implements DiagnosticCheck {
         HttpExchange discovery = obs.discovery();
         if (discovery == null || discovery.status() != 200) {
             return List.of();
+        }
+        if (Masked.whole(discovery.responseBody())) {
+            return List.of(Masked.notJudged(CHECK_ID, "Advertised hooks",
+                    "Which hooks and services the payer's discovery document lists is not known.",
+                    Support.describe(discovery)));
         }
         JsonNode services = Support.parseJson(discovery.responseBody())
                 .map(json -> json.path("services"))
@@ -150,8 +156,8 @@ public final class DiscoveryServicesCheck implements DiagnosticCheck {
             if (id == null) {
                 return List.of(noId(hook, consequence, evidence));
             }
-            // The body is redacted, and a JWT-shaped id loses its URL-safe last part to the mask. The run called
-            // the original, so only the rest is judged. A mask anywhere else is the payer's own text.
+            // The body is redacted, and a JWT-shaped id loses its last part, URL-safe or not, to the mask. The run
+            // judges the original, so only the rest is judged here. A mask anywhere else is the payer's own text.
             if (!isUrlSafeServiceId(withoutJwtMask(id))) {
                 return List.of(unusableId(hook, id, consequence, evidence));
             }

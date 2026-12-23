@@ -287,6 +287,59 @@ test('invariant 3: flags a JWT signature and accepts the token with its signatur
   assertFlagged(`id-${token}`);
 });
 
+// A signature is base64 or base64url: +, / and = are its characters too, also spelled as JSON escapes.
+
+/** Each base64 symbol base64url lacks, plain and as its JSON escapes in either hex case at several depths. */
+const SYMBOL_SPELLINGS = ['+', '/', '='].flatMap(symbol => {
+  const hex = symbol.charCodeAt(0).toString(16);
+  const escapes = [1, 2, 3, 4].flatMap(depth => [`u00${hex}`, `u00${hex.toUpperCase()}`, ...(symbol === '/' ? ['/'] : [])]
+    .map(spelled => '\\'.repeat(depth) + spelled));
+  return [symbol, ...new Set(escapes)];
+});
+
+/** The names of the entry points that find a leak in `text`: the text itself, a file that records it, and that file parsed. */
+const flaggedBy = text => [['text', findTextLeaks(text)], ['file', invariants.findFileLeaks(JSON.stringify({ responseBody: text }))],
+  ['json', findJsonLeaks({ responseBody: text })]].filter(([, leaks]) => leaks.length > 0).map(([entry]) => entry);
+
+test('invariant 3: flags a JWT signature over the whole base64 alphabet, plain and JSON-escaped, at every entry point', () => {
+  const token = jwt({ alg: 'none' }, { sub: 'fake' }, '');
+  const missed = [];
+  for (const symbol of SYMBOL_SPELLINGS) {
+    for (const [place, signature] of [['start', `${symbol}FAKEsig`], ['middle', `FAKE${symbol}sig`], ['end', `FAKEsig${symbol}`], ['alone', symbol]]) {
+      const text = `${token}${signature}`;
+      const placed = [text, `sent ${text} today`, `${text}.`, JSON.stringify({ note: text })];
+      // The plain symbols and the escapes JSON itself may spell them with, inside a JSON string as they are.
+      if (!symbol.startsWith('\\\\')) placed.push(`{"note":"${text}"}`);
+      placed.forEach((one, i) => {
+        const entries = flaggedBy(one);
+        if (entries.length < 3) missed.push(`${symbol} at the ${place}, text ${i}: flagged by ${entries}`);
+      });
+    }
+    // A second token behind the first, whose own signature is masked or missing.
+    for (const between of [`${MASK}.`, `${MASK} `, ' ', '. ']) {
+      const entries = flaggedBy(`${token}${between}${token}${symbol}FAKEsig`);
+      if (entries.length < 3) missed.push(`${symbol} in a second token behind ${between}: flagged by ${entries}`);
+    }
+  }
+  assert.deepEqual(missed, []);
+});
+
+test('invariant 3: accepts every form the Redactor writes for a signature over the whole base64 alphabet', () => {
+  // The outputs RedactorTest pins for such signatures, and masks that follow one directly.
+  const [first, second, third] = ['first', 'second', 'third'].map(sub => jwt({ alg: 'none' }, { sub }, ''));
+  for (const out of [`${first}${MASK}`, MASK, `${first}${MASK}.${second}${MASK}`, `${first}${MASK}.${second}${MASK}.${third}${MASK}`,
+    `${first}${MASK}.`, `${first}${MASK} ${second}${MASK}`, `${first}${MASK}.${second.split('.')[1]}.${MASK}`,
+    `${first}${MASK}${MASK}`, `${first}${MASK}: ${MASK}`, `${first} and ${second}`]) {
+    for (const text of [out, `sent ${out} today`, JSON.stringify({ note: out }), JSON.stringify({ body: JSON.stringify({ note: out }) })]) {
+      assert.deepEqual(flaggedBy(text), [], text);
+    }
+  }
+  const token = jwt({ alg: 'none' }, { sub: 'fake' }, '');
+  for (const text of ['https://payer.example.test/a/b=c+d/e.f.g', `sent ${token}`, `sent ${token} today`, `${token.slice(0, -1)}/path`]) {
+    assertAccepted(text);
+  }
+});
+
 test('invariant 3: flags a JWT whose header or payload holds a secret once decoded', () => {
   const secretClaims = [{ client_secret: 's3cr3t' }, { ctx: { password: 's3cr3t' } }, { jwk: { kty: 'RSA', d: 's3cr3t' } },
     { note: 'Bearer FAKE-credential-0002' }, { pem: '-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----' },
@@ -903,8 +956,8 @@ test('decision 9: an object-literal key is read at every decoding, and through a
   }
   assert.ok(spacedJudged >= 5 * 19 * 4, `${spacedJudged} spaced forms judged`);
   assert.deepEqual(spaced.slice(0, 12), [], `${spaced.length} of ${2 * spacedJudged} spaced forms wrong`);
-  // Scope as decided: the key first after the brace, its value in double quotes.
-  assert.deepEqual(entryPoints('{note: 1, password: "FAKE-literal-0003"}'), [false, false, false]);
+  // A secret name used as a key anywhere in prose is read too, as the Redactor reads it (it masks this text whole).
+  assert.deepEqual(entryPoints('{note: 1, password: "FAKE-literal-0003"}'), [true, true, true]);
 });
 
 test('decision 11: a loosely read key keeps a word in front of its mask only under an Authorization-style name', () => {
@@ -1182,9 +1235,18 @@ const OUTPUT_GRIDS = {
   'generic-separator-unicode-grid': 11940,
 };
 
+/**
+ * Grids of current Redactor outputs judged on both sides at every entry point, with their row counts: each input holds a
+ * live value the Redactor masks, so the check must flag it, and must accept the Redactor's output.
+ */
+const SEPARATOR_CLASS_GRIDS = {
+  'member-separator-class-grid': 10160,
+};
+
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
-  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
+  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
+    'member-boundary-name-grid', 'prose-key-line-end-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1252,6 +1314,33 @@ for (const [name, rows] of Object.entries(OUTPUT_GRIDS)) {
     assert.equal(pairs.length, rows, 'rows');
     assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
     assert.equal(outputsFlagged.length, 0, `${outputsFlagged.length} of ${rows} outputs flagged`);
+  });
+}
+
+for (const [name, rows] of Object.entries(SEPARATOR_CLASS_GRIDS)) {
+  test(`flags every input and accepts every Redactor output at every entry point, with any separator class character before a member's colon: ${name} (${rows} rows)`, () => {
+    // Between a member's closing quote and its colon, every whitespace, Unicode space separator, format and control
+    // character reads as a space does, for generic secret fields and JWK private members alike. The class is generated
+    // here from its Unicode categories, apart from the Redactor's, and the grid must hold every one of its characters.
+    const separators = [];
+    for (let c = 0; c <= 0x10FFFF; c++) {
+      if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(c);
+    }
+    assert.equal(separators.length, 254, 'separator class characters');
+    const pairs = grid(name);
+    assert.equal(pairs.length, rows, 'rows');
+    const inputs = pairs.map(([input]) => input).join('\n');
+    const absent = separators.filter(c => !inputs.includes(String.fromCodePoint(c)));
+    assert.deepEqual(absent.map(c => c.toString(16)), [], 'separator class characters no input holds raw');
+    const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+      invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+      findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+    const missed = pairs.filter(([input]) => !entryPoints(input).every(Boolean)).map(([input]) => input);
+    const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean)).map(([, out]) => out);
+    const valuesKept = pairs.filter(([, out]) => out.includes('c0ntr0lS3p'));
+    assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
+    assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${rows} inputs not flagged at every entry point`);
+    assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of ${rows} outputs flagged`);
   });
 }
 
@@ -1356,6 +1445,10 @@ const HOSTILE = {
   'a backslash run': n => `x${'\\'.repeat(n)}`,
   'token runs': n => 'eyJ-'.repeat(n / 4),
   'token pieces': n => 'eyJhbGciOiJub25lIn0.'.repeat(n / 20),
+  'tokens with base64 signatures': n => 'eyJhIjoxfQ.eyJiIjoyfQ.+a/b= '.repeat(n / 28),
+  'tokens right behind base64 signatures': n => 'eyJhIjoxfQ.eyJiIjoyfQ.a+'.repeat(n / 24),
+  'a long base64 signature': n => `eyJhIjoxfQ.eyJiIjoyfQ.${'+/='.repeat(n / 3)}`,
+  'tokens before backslash runs': n => `eyJhIjoxfQ.eyJiIjoyfQ.${'\\'.repeat(100)}`.repeat(n / 122),
   'scheme words': n => 'Bearer '.repeat(n / 7),
   'schemes before long whitespace': n => `Bearer${' '.repeat(50)}"`.repeat(n / 57),
   'a key before a long separator run': n => `client${'_'.repeat(n)}x`,
@@ -1369,6 +1462,15 @@ const HOSTILE = {
   'armor starts': n => '-----BEGIN '.repeat(n / 11),
   'blank header lines': n => 'Cookie:\n'.repeat(n / 8),
   'masked form keys': n => `api_key=${MASK}&`.repeat(n / 19),
+  'masked prose keys on one line': n => `client_secret: ${MASK} `.repeat(n / 26),
+  'quotes and backslashes after a masked prose value': n => `client_secret: ${MASK} ${'\\\\\\" '.repeat(n / 5)}`,
+  'quotes and commas after masked prose values': n => `password: ${MASK}",`.repeat(n / 22),
+  'tails a mask would join to the next key': n => `password: ${MASK};x;`.repeat(n / 23),
+  'prose keys only a decoding shows, with quotes behind their masks': n => `(\\u0070assword: ${MASK}" `.repeat(n / 28),
+  'prose keys only a decoding shows, before a cut': n => `${`(\\u0070assword: ${MASK}" `.repeat(n / 28)}{"secret": "x`,
+  'prose keys only a decoding shows, before values held out': n => '(\\u0070assword: see {"a":1}\n'.repeat(n / 28),
+  'prose keys only a decoding shows, before backslash runs': n => `(\\u0070assword: see ${'\\'.repeat(100)}\n`.repeat(n / 122),
+  'a long run of spaces inside a prose key\'s value': n => `password: see${' '.repeat(n)}the docs`,
   'embedded values': n => 'log {"a":1} '.repeat(n / 12),
   'broken starts before masked keys': n => `{"password":"${MASK}" `.repeat(n / 25),
   'strings that spell kty': n => JSON.stringify(Array.from({ length: n / 30 }, (_, i) => ({ a: `kty${i}`, d: MASK }))),
@@ -1391,3 +1493,406 @@ test('reads long hostile texts in work that grows with their length, not its squ
   }
   assert.deepEqual(slow, []);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One separator class between a member name's closing quote and its colon, in the Redactor and in the check alike.
+
+const CORE = '../../workbench-core/src/main/java/io/github/dflippojr/payerworkbench/core/';
+
+/** The characters of the separator class, generated from their Unicode categories. */
+function separatorClass() {
+  const separators = [];
+  for (let c = 0; c <= 0x10FFFF; c++) {
+    if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(c);
+  }
+  return separators;
+}
+
+/** `c` as JSON unicode escapes, one per UTF-16 unit. */
+const unicodeEscaped = c => String.fromCodePoint(c).split('')
+  .map(unit => `\\u${unit.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join('');
+
+/**
+ * Where a source builds a quantified whitespace run (a character class, \s, or a constant that holds one) right before
+ * a colon from anything but the shared separator class: SEPARATOR_CHARACTERS in the Redactor, KEY_SEPARATOR in the
+ * check, or a constant built from it. Java string concatenation and template substitutions are joined first, keeping
+ * line numbers.
+ */
+function handWrittenBoundarySpaces(file) {
+  const keepLines = text => text.replace(/[^\n]/g, '');
+  const src = readFileSync(here(file), 'utf8')
+    .replace(/"\s*\+\s*"/g, m => keepLines(m))
+    .replace(/\+\s*([A-Z_]+)\s*\+\s*"/g, (m, id) => `+ "{${id}}${keepLines(m)}`)
+    .replace(/"\s*\+\s*([\w.]+(?:\([^()]*\))?)\s*\+\s*"/g, (m, id) => `{${id}}${keepLines(m)}`)
+    .replace(/\$\{(\w+)\}/g, '{$1}');
+  const shared = /SEPARATOR_CHARACTERS|KEY_SEPARATOR/;
+  const space = /\\\\s|\\s|\[ \\\\?t|\{WS\}|\\\\t|\\t/;
+  const definitions = new Map([...src.matchAll(/(?:String|const)\s+(\w+)\s*=([^;]*);/g)].map(m => [m[1], m[2]]));
+  const usesShared = (id, seen = new Set()) => {
+    const definition = definitions.get(id) ?? '';
+    if (shared.test(definition)) return true;
+    seen.add(id);
+    return [...definition.matchAll(/\{(\w+)\}|\b([A-Z][A-Z_]{2,})\b/g)].map(m => m[1] ?? m[2])
+      .some(other => definitions.has(other) && !seen.has(other) && usesShared(other, seen));
+  };
+  const found = [];
+  const boundary = /(\[(?:\\.|[^\]\\\n'])*\]|\\\\s|\\s|\(\?:(?:\\.|[^()\\\n])*\))[*+]+:|\{(\w+)\}[*+]*:/g;
+  for (const m of src.matchAll(boundary)) {
+    const narrow = m[2] ? definitions.has(m[2]) && space.test(definitions.get(m[2])) && !usesShared(m[2])
+      : space.test(m[1]) && !shared.test(m[1]);
+    if (narrow) found.push(`${file.split('/').pop()}:${src.slice(0, m.index).split('\n').length}: ${m[0]}`);
+  }
+  return found;
+}
+
+test('the Redactor and the check read one separator class between a member name and its colon', () => {
+  const files = [`${CORE}Redactor.java`, `${CORE}JsonRedaction.java`, `${CORE}ProseRedaction.java`, './invariants.mjs'];
+  assert.deepEqual(files.flatMap(handWrittenBoundarySpaces), [],
+    'a hand-written whitespace class before a colon; build it from the shared separator class');
+  // Both definitions hold the same characters: the Redactor's as a Java regex class body, the check's as a JS one.
+  const javaBody = readFileSync(here(`${CORE}Redactor.java`), 'utf8')
+    .match(/String SEPARATOR_CHARACTERS = "((?:\\.|[^"\\])*)";/)[1].replace(/\\\\/g, '\\');
+  const jsBody = readFileSync(here('./invariants.mjs'), 'utf8').match(/const KEY_SEPARATOR = String\.raw`([^`]*)`;/)[1];
+  assert.equal(javaBody, jsBody, 'the Redactor\'s and the check\'s separator classes');
+  assert.equal(separatorClass().length, 254, 'separator class characters');
+});
+
+test('flags a JWK private member read across values when any separator class character stands before the kty colon or the member\'s', () => {
+  // The kty member sits outside the object or text that holds the private member, so only the reading across values
+  // makes the member private. Each separator is spelled raw and as unicode escapes.
+  const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+    invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+    findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+  const missed = [];
+  let texts = 0;
+  for (const c of separatorClass()) {
+    for (const spelled of [String.fromCodePoint(c), unicodeEscaped(c)]) {
+      for (const name of PRIVATE_MEMBERS) {
+        const kty = name === 'k' ? 'oct' : 'RSA';
+        for (const text of [`"kty"${spelled}:"${kty}"; {"${name}":"c0ntr0lS3p"}`,
+          `{"note":"x"}, "kty"${spelled}:"${kty}", "${name}"${spelled}:"c0ntr0lS3p"`]) {
+          texts++;
+          if (!entryPoints(text).every(Boolean)) missed.push(text);
+        }
+      }
+    }
+  }
+  assert.equal(texts, 254 * 2 * 8 * 2);
+  assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${texts} texts not flagged at every entry point`);
+});
+
+test('flags every input and accepts every Redactor output for a JWK member name that spells a member boundary with any separator class character: member-boundary-name-grid (762 rows)', () => {
+  // The Redactor masks such a text whole, as a JSON text, as JSON held in a JSON string and as a tree's member name.
+  const pairs = grid('member-boundary-name-grid');
+  assert.equal(pairs.length, 762, 'rows');
+  const entryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+    invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+    findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+  const valuesKept = pairs.filter(([, out]) => out.includes('public'));
+  const missed = pairs.filter(([input]) => !entryPoints(input).every(Boolean)).map(([input]) => input);
+  const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean)).map(([, out]) => out);
+  assert.equal(valuesKept.length, 0, `${valuesKept.length} of 762 outputs keep the value`);
+  assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of 762 inputs not flagged at every entry point`);
+  assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of 762 outputs flagged`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Credential shapes read as the plain shape they spell: a scheme credential after any separator class character, a form
+// key spelled with percent escapes, a secret key in prose written YAML-style or single-quoted, and key armor in any
+// letter case. RedactorCredentialShapeTest writes the grids.
+
+/** Whether every entry point flags `text`, and the verdict of each. */
+const shapeEntryPoints = text => [findTextLeaks(text), findTextLeaks(JSON.stringify({ responseBody: text })),
+  invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
+  findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+
+/** The characters of the separator class, generated from their Unicode categories. */
+function separatorClassCharacters() {
+  const separators = [];
+  for (let c = 0; c <= 0x10FFFF; c++) {
+    if (c >= 0xD800 && c <= 0xDFFF) continue;
+    if (/[\s\p{Z}\p{Cf}\p{Cc}]/u.test(String.fromCodePoint(c))) separators.push(String.fromCodePoint(c));
+  }
+  return separators;
+}
+
+test('flags a scheme credential after any separator class character, and accepts the scheme in front of the mask', () => {
+  const separators = separatorClassCharacters();
+  assert.equal(separators.length, 254, 'separator class characters');
+  const missed = [];
+  for (const sep of separators) {
+    for (const scheme of ['Bearer', 'Basic', 'Token', 'DPoP']) {
+      // After Token and DPoP, which are ordinary words too, a line break separates nothing.
+      if ((scheme === 'Token' || scheme === 'DPoP') && /[\n\x0B\f\r\u0085\u2028\u2029]/.test(sep)) continue;
+      const text = `sent ${scheme}${sep}synth-t0ken.Sep42 to the payer`;
+      if (!shapeEntryPoints(text).every(Boolean)) missed.push(JSON.stringify(text));
+    }
+  }
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} not flagged at every entry point`);
+  for (const scheme of ['Bearer', 'Basic', 'Token', 'DPoP']) {
+    assert.deepEqual(shapeEntryPoints(`sent ${scheme} ${MASK} to the payer`), [false, false, false, false, false]);
+  }
+});
+
+test('flags a form secret whose key is spelled with percent escapes, and accepts it masked', () => {
+  for (const key of ['%63lient_secret', 'client%5Fsecret', 'client%5fsecret', 'client_secre%74', '%70%61%73%73%77%6F%72%64',
+    'API%5FKEY', 'api%2Dkey', 'private_%E2%84%AAey', '%5Fclient_secret']) {
+    for (const text of [`${key}=f0rmS3cret-synth.42`, `grant_type=client_credentials&${key}=f0rmS3cret-synth.42&scope=read`,
+      `GET https://payer.example/token?${key}=f0rmS3cret-synth.42 200`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+      assert.deepEqual(shapeEntryPoints(text.replace('f0rmS3cret-synth.42', MASK)), [false, false, false, false, false], text);
+    }
+  }
+  // What the escapes spell decides: a name that is no secret one is no secret.
+  for (const text of ['x%63lient_secret=f0rmS3cret-synth.42', 'client%5Fsecretx=f0rmS3cret-synth.42',
+    'a=1%26%63lient_secret=f0rmS3cret-synth.42', 'q=caf%C3%A9&page=2']) {
+    assertAccepted(text);
+  }
+});
+
+test('flags a secret key in prose written YAML-style or single-quoted, and accepts it masked or as prose', () => {
+  for (const name of ['client_secret', 'password', 'api_key', 'clientSecret', 'private-key', 'assertion']) {
+    for (const key of [name, `'${name}'`]) {
+      for (const value of ['pr0s3Key-synth.42', "'pr0s3Key-synth.42'", '"pr0s3Key-synth.42"', 'pr0s3Key-synth.42 and more']) {
+        for (const text of [`${key}: ${value}`, `config ${key}:\t${value}\nnext: line`, `${key}\u00A0: ${value}`]) {
+          assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+        }
+      }
+      assert.deepEqual(shapeEntryPoints(`config ${key}: ${MASK}\nnext: line`), [false, false, false, false, false], key);
+    }
+  }
+  // Prose after the colon is no credential: all-letter words, as after a scheme; and a blank value is none.
+  for (const text of ['client_secret: see the docs', 'Rotate the client secret: once a year.', 'password:',
+    '[INFO] client_secret: see the docs']) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags key armor in any letter case, whole or cut short', () => {
+  for (const header of ['-----begin private key-----', '-----Begin Rsa Private Key-----', '-----BEGIN private key-----',
+    '-----begin PGP PRIVATE KEY BLOCK-----', '-----bEgIn cErTiFiCaTe-----']) {
+    for (const text of [`pasted:\n${header}\nk3yM4t3r14l-synth-0001\n-----end private key-----`, `pasted:\n${header}\nk3yM4t3r14l`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+    }
+  }
+});
+
+test('flags a second secret key on a line whose first value is already masked, after any terminator of the mask', () => {
+  for (const first of ['client_secret: ', "'client_secret': "]) {
+    for (const after of [`${MASK} `, `${MASK}\u00A0`, `${MASK}\t`, `'${MASK}' `, `'${MASK}', `, `"${MASK}" `, `${MASK}, `,
+      `${MASK}; `, `${MASK}) `, `${MASK}] `, `${MASK}} `, `${MASK}\\ `]) {
+      for (const second of ['password: ', "'password': "]) {
+        const text = `${first}${after}${second}pr0s3Key-synth.42`;
+        assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+        assert.deepEqual(shapeEntryPoints(`${first}${after}${second}${MASK}`), [false, false, false, false, false], text);
+      }
+    }
+  }
+  // A masked value with nothing but blank or prose after it is the Redactor's own output.
+  for (const text of [`client_secret: ${MASK}  `, `client_secret: ${MASK}, see the docs`,
+    `'client_secret': '${MASK}', 'password': '${MASK}'`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags what follows a masked prose value on its line unless it is prose, and accepts it masked', () => {
+  const value = 'pr0s3Key-synth.42';
+  for (const first of ['client_secret: ', "'client_secret': "]) {
+    for (const after of [`${MASK} `, `'${MASK}' `, `"${MASK}" `, `${MASK}, `, `${MASK}; `, `${MASK}) `, `${MASK}\u00A0`]) {
+      for (const tail of [value, `'${value}'`, `"${value}"`, `see ${value}`]) {
+        for (const [text, out] of [[`${first}${after}${tail}`, `${first}${MASK}`],
+          [`${first}${after}${tail} password: ${value}`, `${first}${MASK} password: ${MASK}`],
+          [`config ${first}${after}${tail}\nnext line`, `config ${first}${MASK}\nnext line`]]) {
+          assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+          assert.deepEqual(shapeEntryPoints(out), [false, false, false, false, false], out);
+        }
+      }
+    }
+  }
+  for (const text of [`client_secret: ${MASK} see the docs`, `client_secret: ${MASK}, see the docs.`, `client_secret: ${MASK})`,
+    `client_secret: ${MASK}\nnext line`, `'client_secret': '${MASK}', 'password': '${MASK}'`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags what follows a masked prose value to its line end unless a string closes there, and accepts it masked', () => {
+  // A quote and JSON punctuation after a masked prose value end nothing in prose: no string is open there.
+  const token = 'pr0s3Key-synth.42';
+  const missed = [];
+  for (const quote of ['"', '\\"', '\'"']) {
+    for (const punctuation of [',', ':', '}', ']', ' , ']) {
+      const after = `password: ${MASK}${quote}${punctuation}`;
+      for (const [text, out] of [[`${after}${token}`, `password: ${MASK}`],
+        [`${after}api_key: ${token}`, punctuation === ':' ? `password: ${MASK}` : `${after}api_key: ${MASK}`]]) {
+        if (!shapeEntryPoints(text).every(Boolean)) missed.push(text);
+        assert.deepEqual(shapeEntryPoints(out), [false, false, false, false, false], out);
+      }
+    }
+  }
+  for (const text of [`password: "${MASK}" x",${token}`, `password: "${MASK}", "b": "${token}"`,
+    `password: ${MASK};x;api_key: ${token}`, `password: ${MASK} t0k;_api_key: ${token}`]) {
+    if (!shapeEntryPoints(text).every(Boolean)) missed.push(text);
+  }
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} not flagged at every entry point`);
+  // A mask the Redactor wrote before a key it would otherwise join, and JSON that reads, where the string closes.
+  for (const text of [`password: ${MASK}`, `{"note":"password: ${MASK}","b":"${token}"}`, `["password: ${MASK}","${token}"]`,
+    `{"a":{"note":"password: ${MASK}"},"b":"${token}"}`]) {
+    assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+  }
+});
+
+test('flags a secret key in prose whose name spells s with the long s exactly where the Redactor masks one', () => {
+  // U+017F folds to s: a secret name with any s spelled so is the name. A long s before a name is no letter of a
+  // longer name, so the key still starts there, as the Redactor reads it.
+  const value = 'pr0s3Key-synth.42';
+  const longS = '\u017F';
+  const names = new Set();
+  for (const name of ['client_secret', 'access_token', 'refresh_token', 'password', 'secret', 'client_assertion', 'assertion']) {
+    for (let at = name.indexOf('s'); at >= 0; at = name.indexOf('s', at + 1)) names.add(name.slice(0, at) + longS + name.slice(at + 1));
+    names.add(name.replaceAll('s', longS));
+  }
+  assert.equal(names.size, 15);
+  const wrong = [];
+  for (const name of names) {
+    for (const [text, out] of [[`${name}: ${value}`, `${name}: ${MASK}`], [`'${name}': '${value}'`, `'${name}': ${MASK}`]]) {
+      if (!shapeEntryPoints(text).every(Boolean)) wrong.push(`not flagged: ${text}`);
+      if (shapeEntryPoints(out).some(Boolean)) wrong.push(`flagged: ${out}`);
+    }
+  }
+  for (const [text, out] of [[`${longS}password: ${value}`, `${longS}password: ${MASK}`],
+    [`x${longS}password: ${value}`, `x${longS}password: ${MASK}`],
+    [`{pa${longS}${longS}word: "${value}"}`, `{pa${longS}${longS}word: ${MASK}`],
+    // Only the name folds: a key still starts after a JSON escape letter in either case.
+    ...[...'NRTBF'].flatMap(escape => [[`x\\${escape}password: ${value}`, `x\\${escape}password: ${MASK}`],
+      [`x\\${escape}'client_secret': '${value}'`, `x\\${escape}'client_secret': ${MASK}`]])]) {
+    if (!shapeEntryPoints(text).every(Boolean)) wrong.push(`not flagged: ${text}`);
+    if (shapeEntryPoints(out).some(Boolean)) wrong.push(`flagged: ${out}`);
+  }
+  assert.deepEqual(shapeEntryPoints(`Rotate the pa${longS}${longS}word: once a year.`), [false, false, false, false, false]);
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong`);
+});
+
+/** The credentials of the prose key end grid all start so; none of its other words does. */
+const END_TOKEN = 'gr1d-Synth.';
+
+/** `text` in each carrier its line may sit in one level up, as RedactorCredentialShapeTest.endCarriers builds them. */
+function endCarriers(text) {
+  const json = JSON.stringify({ note: text });
+  const listed = `[0,${JSON.stringify(text)}]`;
+  let nested = `${listed} end`;
+  for (let level = 0; level < 8; level++) nested = JSON.stringify({ n: nested });
+  return [text, json, JSON.stringify({ body: json }), `body ${json} end`, `body [0,${JSON.stringify(text)},{"id":7,"id":8}] end`,
+    `body ${JSON.stringify(listed).slice(1, -1)} end`, nested, `{"x" ${json}`];
+}
+
+/**
+ * The crossed grid of where a prose key's value and its masked tail end (RedactorCredentialShapeTest.proseKeyEndCases
+ * generates the same texts): the key x its value x what follows it x how its line ends.
+ */
+function proseKeyEndCases() {
+  const afters = ['', '" read on'];
+  for (const quote of ['"', '\\"', '\\u0022']) for (const punctuation of [',', ':', '}']) afters.push(`${quote}${punctuation}${END_TOKEN}72`);
+  const cases = [];
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ']) {
+    for (const value of ['', MASK, `"${MASK}"`, 'read the guide', `${END_TOKEN}71`]) {
+      for (const after of afters) {
+        for (const ending of ['\nread on', ` {"refresh_token": "${END_TOKEN}73`, ` \\u007b"refresh_token": "${END_TOKEN}73`,
+          ` secret: ${END_TOKEN}74`]) cases.push(key + value + after + ending);
+      }
+    }
+  }
+  return cases;
+}
+
+/** The grid's inputs with the verdict of every entry point on each, read once for the tests below. */
+const proseKeyEndVerdicts = (() => {
+  let known;
+  return () => (known ??= proseKeyEndCases().flatMap(endCarriers).map(input => [input, shapeEntryPoints(input)]));
+})();
+
+test('flags every credential on a prose key\'s line, whatever quote stands before it, on every reading and in every carrier', () => {
+  const read = proseKeyEndVerdicts();
+  assert.equal(read.length, 2 * 5 * 11 * 4 * 8);
+  const missed = read.filter(([input, verdicts]) => input.includes(END_TOKEN) && !verdicts.every(Boolean)).map(([input]) => input);
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} of ${read.length} inputs not flagged at every entry point`);
+});
+
+test('flags a credential under a key only a decoding shows in JSON that reads but is not judged as a value', () => {
+  const missed = endCarriers(`conf \\u0028id_token: ${END_TOKEN}71`).slice(4, 7).filter(input => !shapeEntryPoints(input).every(Boolean));
+  assert.deepEqual(missed, []);
+});
+
+test('accepts a masked value and prose behind a quote on a prose key\'s line in the string that holds it', () => {
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ', 'conf\\u2028id_token: ']) {
+    for (const line of [`${key}${MASK}" read on`, `${key}"${MASK}" read on`, `${key}"${MASK}"\\\\n`, `${key}'${MASK}'\\\\n.`]) {
+      for (const text of endCarriers(line).slice(0, 3)) assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+    }
+  }
+});
+
+test('ends a prose key\'s value and its masked tail as the Redactor does: flags what it masks, accepts what it writes', () => {
+  const pairs = grid('prose-key-line-end-grid');
+  const read = proseKeyEndVerdicts();
+  assert.deepEqual(pairs.map(([input]) => input), read.map(([input]) => input), 'the committed grid holds the generated inputs');
+  const wrong = [];
+  for (const [i, [input, out]] of pairs.entries()) {
+    const verdicts = read[i][1];
+    if (out.includes(END_TOKEN)) wrong.push(`credential kept: ${out}`);
+    const kept = out === canonical(input);
+    if (!kept && !verdicts.every(Boolean)) wrong.push(`masked and not flagged: ${input}`);
+    // Past the level bound the check counts any bracket, the mask's own too, as a JSON-looking start, and so any secret
+    // key after one: it is stricter there than the Redactor, on a line it leaves as on one it masked.
+    if (i % 8 === 6) continue;
+    if (kept && verdicts.some(Boolean)) wrong.push(`left and flagged: ${input}`);
+    if (shapeEntryPoints(out).some(Boolean)) wrong.push(`output flagged: ${out}`);
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong of ${pairs.length}`);
+});
+
+test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
+  for (const key of ['client%FFsecret', 'client%80secret', 'client%C1%9Fsecret', 'client%C0secret', 'client%E2%80secret',
+    'pass%FEword', 'api%C1%ADkey']) {
+    for (const text of [`${key}=f0rmS3cret-synth.42`, `grant_type=client_credentials&${key}=f0rmS3cret-synth.42&scope=read`]) {
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+      assert.deepEqual(shapeEntryPoints(text.replace('f0rmS3cret-synth.42', MASK)), [false, false, false, false, false], text);
+    }
+  }
+});
+
+test('reads the armor word as secret vocabulary whatever follows it, after a JSON-looking start that does not read', () => {
+  // Also with a letter Java's ignore-case compare reads as one of the word's, as the Redactor reads it.
+  for (const word of ['-----BEGIN', '-----begin', '-----Begin', '-----BEG\u0131N', '-----beg\u0130n']) {
+    for (const after of [' ', '\t', '\u00A0', '\n', '']) {
+      const text = `note {"k": "${word}${after}PRIVATE KEY-----\nk3yM4t3r14l-synth-0003`;
+      assert.deepEqual(shapeEntryPoints(text), [true, true, true, true, true], text);
+    }
+    assert.deepEqual(shapeEntryPoints(`note {"k": ${word}`), [true, true, true, true, true], word);
+  }
+  assert.deepEqual(shapeEntryPoints(`note ${MASK}`), [false, false, false, false, false]);
+});
+
+/** The credential shape grids, with their row counts. */
+const CREDENTIAL_SHAPE_GRIDS = {
+  'scheme-separator-class-grid': 3006,
+  'encoded-form-key-grid': 1128,
+  'prose-key-grid': 2403,
+  'armor-case-grid': 405,
+  'prose-key-after-mask-grid': 303,
+  'encoded-form-key-reading-grid': 72,
+  'armor-word-gate-grid': 90,
+  'prose-key-mask-tail-grid': 519,
+  'prose-key-mask-quote-grid': 294,
+  'prose-key-long-s-grid': 132,
+};
+
+for (const [name, rows] of Object.entries(CREDENTIAL_SHAPE_GRIDS)) {
+  test(`flags every input the Redactor masks and accepts every Redactor output at every entry point: ${name} (${rows} rows)`, () => {
+    const pairs = grid(name);
+    assert.equal(pairs.length, rows, 'rows');
+    const missed = pairs.filter(([input, out]) => out !== canonical(input) && !shapeEntryPoints(input).every(Boolean))
+      .map(([input]) => input);
+    const outputsFlagged = pairs.filter(([, out]) => shapeEntryPoints(out).some(Boolean)).map(([, out]) => out);
+    assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${rows} masked inputs not flagged at every entry point`);
+    assert.deepEqual(outputsFlagged.slice(0, 3), [], `${outputsFlagged.length} of ${rows} outputs flagged`);
+  });
+}
