@@ -289,12 +289,17 @@ class MaskedTextTest {
             assertOnly(igVersion(MASK, "2.1.0"), Severity.WARN);
             assertOnly(igVersion(MASK, "1.0.0"), Severity.FAIL);
             assertOnly(igVersion("{\"services\":[]}", "2.0.1"), Severity.PASS);
+            assertOnly(igVersion(500, MASK, "2.0.1"), Severity.PASS);
         }
 
         private static List<Finding> igVersion(String discovery, String inHookAnswer) {
+            return igVersion(200, discovery, inHookAnswer);
+        }
+
+        private static List<Finding> igVersion(int status, String discovery, String inHookAnswer) {
             var run = healthy().hookBody("{\"cards\":[],\"note\":"
                     + "\"http://hl7.org/fhir/us/davinci-crd/StructureDefinition/profile-x|" + inHookAnswer + "\"}");
-            run.discovery = discovery(200, discovery);
+            run.discovery = discovery(status, discovery);
             return new IgVersionCheck().evaluate(run.build());
         }
 

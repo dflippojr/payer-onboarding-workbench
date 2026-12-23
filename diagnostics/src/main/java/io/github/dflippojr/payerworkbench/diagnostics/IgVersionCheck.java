@@ -45,7 +45,7 @@ public final class IgVersionCheck implements DiagnosticCheck {
             if (obs.discovery() == null || !Support.isSuccess(obs.discovery().status())) {
                 return List.of();
             }
-            if (Masked.whole(obs.discovery().responseBody()) || obs.hookResponses().stream()
+            if (discoveryMasked(obs) || obs.hookResponses().stream()
                     .anyMatch(hook -> Masked.whole(hook.exchange().responseBody()))) {
                 return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
                         "No answer that could be read says which version of the CRD implementation guide the payer "
@@ -74,7 +74,7 @@ public final class IgVersionCheck implements DiagnosticCheck {
         String want = normalize(expected);
         String got = normalize(o.version());
         if (want.equals(got)) {
-            if (Masked.whole(obs.discovery() == null ? null : obs.discovery().responseBody())) {
+            if (discoveryMasked(obs)) {
                 return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
                         "A hook response names the version the connection record expects, but which version discovery "
                                 + "names, which is read first, is not known.",
@@ -109,6 +109,12 @@ public final class IgVersionCheck implements DiagnosticCheck {
         }
         return "One side is a pre-release (ballot) of the CRD IG and the other is the release, and a ballot can "
                 + "differ from the published IG in fields and code systems.";
+    }
+
+    /** Whether nothing is left of a discovery answer that {@link #fromDiscovery} would read. */
+    private static boolean discoveryMasked(RunObservations obs) {
+        return obs.discovery() != null && obs.discovery().status() == 200
+                && Masked.whole(obs.discovery().responseBody());
     }
 
     private static Optional<Observed> fromDiscovery(RunObservations obs) {
