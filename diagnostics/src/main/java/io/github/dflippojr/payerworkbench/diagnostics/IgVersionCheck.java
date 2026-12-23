@@ -46,10 +46,10 @@ public final class IgVersionCheck implements DiagnosticCheck {
                 return List.of();
             }
             if (discoveryMasked(obs) || obs.hookResponses().stream()
-                    .anyMatch(hook -> Masked.whole(hook.exchange().responseBody()))) {
+                    .anyMatch(hook -> Masked.mayHideWords(hook.exchange().responseBody()))) {
                 return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
-                        "No answer that could be read says which version of the CRD implementation guide the payer "
-                                + "follows, and another answer may say it.",
+                        "What could be read of the answers does not say which version of the CRD implementation guide "
+                                + "the payer follows, and a masked part may say it.",
                         null));
             }
             return List.of(new Finding(CHECK_ID, Severity.INFO, "Payer does not report its CRD IG version",

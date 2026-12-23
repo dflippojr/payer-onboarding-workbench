@@ -12,6 +12,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * {@code tls.handshake}: TLS (and mutual TLS) connections to the payer succeeded.
@@ -23,6 +24,10 @@ import java.util.Set;
 public final class TlsHandshakeCheck implements DiagnosticCheck {
 
     public static final String CHECK_ID = "tls.handshake";
+
+    /** Errors from before a connection was open, so neither TLS nor a slow answer was the cause. */
+    private static final Pattern NEVER_CONNECTED = Pattern.compile(
+            "(?i)connection refused|no route to host|UnknownHostException|UnresolvedAddressException");
 
     @Override
     public String id() {
@@ -46,8 +51,7 @@ public final class TlsHandshakeCheck implements DiagnosticCheck {
             Cause cause = classify(exchange.transportError(), mtls);
             if (cause != null) {
                 failures.putIfAbsent(host + "|" + cause.name(), finding(cause, host, exchange, mtls));
-            } else if (Masked.mayHideWords(exchange.transportError())
-                    && !LatencyCheck.namesTimeout(exchange.transportError())) {
+            } else if (causeMasked(exchange.transportError())) {
                 notJudged.add(Support.describe(exchange));
             }
         }
@@ -67,6 +71,12 @@ public final class TlsHandshakeCheck implements DiagnosticCheck {
                 "Encrypted (HTTPS) connections to the payer were established and its certificate was trusted"
                         + (mtls ? ", and the payer accepted the workbench's client certificate (mutual TLS)." : "."),
                 "origins: " + String.join(", ", okHosts), null));
+    }
+
+    /** Whether a transport error was masked and what is left of it names no cause: not TLS, a timeout or another. */
+    static boolean causeMasked(String error) {
+        return Masked.mayHideWords(error) && classify(error, false) == null && !LatencyCheck.namesTimeout(error)
+                && !NEVER_CONNECTED.matcher(error).find();
     }
 
     private static List<HttpExchange> allExchanges(RunObservations obs) {

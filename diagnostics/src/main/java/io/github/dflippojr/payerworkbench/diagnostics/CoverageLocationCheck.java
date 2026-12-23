@@ -54,26 +54,7 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
             if (json == null) {
                 continue;
             }
-            JsonNode actions = json.path("systemActions");
-            for (int i = 0; actions.isArray() && i < actions.size(); i++) {
-                String path = hook.serviceId() + ": systemActions[" + i + "]";
-                if (classify(actions.get(i).path("resource"), path, misplaced)) {
-                    inSystemActions.add(path);
-                }
-            }
-            JsonNode cards = json.path("cards");
-            for (int c = 0; cards.isArray() && c < cards.size(); c++) {
-                JsonNode suggestions = cards.get(c).path("suggestions");
-                for (int s = 0; suggestions.isArray() && s < suggestions.size(); s++) {
-                    JsonNode suggestionActions = suggestions.get(s).path("actions");
-                    for (int a = 0; suggestionActions.isArray() && a < suggestionActions.size(); a++) {
-                        String path = hook.serviceId() + ": cards[" + c + "].suggestions[" + s + "].actions[" + a + "]";
-                        if (classify(suggestionActions.get(a).path("resource"), path, misplaced)) {
-                            inSuggestions.add(path);
-                        }
-                    }
-                }
-            }
+            locate(json, hook.serviceId(), inSystemActions, inSuggestions, misplaced);
         }
         List<Finding> findings = new ArrayList<>(located(inSystemActions, inSuggestions, misplaced));
         if (!notJudged.isEmpty()) {
@@ -82,6 +63,37 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
                     "Whether an answer carries coverage information, and where, is not known.", notJudged.join("\n")));
         }
         return findings;
+    }
+
+    /** Whether {@code answer} carries coverage information where CRD does not allow it. */
+    static boolean fails(JsonNode answer) {
+        CappedLines misplaced = new CappedLines();
+        locate(answer, "answer", new CappedLines(), new CappedLines(), misplaced);
+        return !misplaced.isEmpty();
+    }
+
+    private static void locate(JsonNode json, String serviceId, CappedLines inSystemActions,
+            CappedLines inSuggestions, CappedLines misplaced) {
+        JsonNode actions = json.path("systemActions");
+        for (int i = 0; actions.isArray() && i < actions.size(); i++) {
+            String path = serviceId + ": systemActions[" + i + "]";
+            if (classify(actions.get(i).path("resource"), path, misplaced)) {
+                inSystemActions.add(path);
+            }
+        }
+        JsonNode cards = json.path("cards");
+        for (int c = 0; cards.isArray() && c < cards.size(); c++) {
+            JsonNode suggestions = cards.get(c).path("suggestions");
+            for (int s = 0; suggestions.isArray() && s < suggestions.size(); s++) {
+                JsonNode suggestionActions = suggestions.get(s).path("actions");
+                for (int a = 0; suggestionActions.isArray() && a < suggestionActions.size(); a++) {
+                    String path = serviceId + ": cards[" + c + "].suggestions[" + s + "].actions[" + a + "]";
+                    if (classify(suggestionActions.get(a).path("resource"), path, misplaced)) {
+                        inSuggestions.add(path);
+                    }
+                }
+            }
+        }
     }
 
     private static List<Finding> located(CappedLines inSystemActions, CappedLines inSuggestions, CappedLines misplaced) {

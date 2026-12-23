@@ -34,9 +34,14 @@ final class Masked {
         return text != null && text.strip().endsWith(Redactor.MASK);
     }
 
+    /** What is left of {@code text} without its masks. */
+    static String visible(String text) {
+        return text.replace(Redactor.MASK, "");
+    }
+
     /** The characters of {@code text} that are left, which the text had at least. */
     static int visibleLength(String text) {
-        return text.replace(Redactor.MASK, "").length();
+        return visible(text).length();
     }
 
     /** The finding for a result that depends on a masked text; {@code subject} is what the check would have judged. */

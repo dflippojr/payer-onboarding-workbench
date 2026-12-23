@@ -78,24 +78,13 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
             }
             CappedLines problems = new CappedLines();
             CappedLines warnings = new CappedLines();
-            JsonNode cards = json.get().get("cards");
-            if (cards == null || !cards.isArray()) {
-                problems.add("missing required \"cards\" array (send [] when there is nothing to say)");
-            } else {
-                for (int i = 0; i < cards.size(); i++) {
-                    cardCount++;
-                    validateCard(cards.get(i), "cards[" + i + "]", problems, warnings);
-                    if (summaryLengthUnknown(cards.get(i).path("summary").asText())) {
-                        notJudged.add(label + ": the length of cards[" + i + "].summary (limit " + MAX_SUMMARY + ")");
-                    }
+            validate(json.get(), problems, warnings);
+            JsonNode cards = json.get().path("cards");
+            for (int i = 0; cards.isArray() && i < cards.size(); i++) {
+                cardCount++;
+                if (summaryLengthUnknown(cards.get(i).path("summary").asText())) {
+                    notJudged.add(label + ": the length of cards[" + i + "].summary (limit " + MAX_SUMMARY + ")");
                 }
-            }
-            // A JSON null is an absent value, as for selectionBehavior below.
-            JsonNode actions = json.get().path("systemActions");
-            if (actions.isArray()) {
-                validateActions(actions, "systemActions", problems, warnings);
-            } else if (!actions.isMissingNode() && !actions.isNull()) {
-                problems.add("\"systemActions\" is not an array");
             }
             if (!problems.isEmpty()) {
                 findings.add(fail(label, problems.join("\n"), exchange));
@@ -124,6 +113,29 @@ public final class ResponseSchemaCheck implements DiagnosticCheck {
                     okCalls + " response(s), " + cardCount + " card(s) checked", null));
         }
         return findings;
+    }
+
+    /** Whether {@code answer}, a JSON object, breaks a rule this check FAILs. */
+    static boolean fails(JsonNode answer) {
+        CappedLines problems = new CappedLines();
+        validate(answer, problems, new CappedLines());
+        return !problems.isEmpty();
+    }
+
+    private static void validate(JsonNode answer, CappedLines problems, CappedLines warnings) {
+        JsonNode cards = answer.path("cards");
+        if (!cards.isArray()) {
+            problems.add("missing required \"cards\" array (send [] when there is nothing to say)");
+        }
+        for (int i = 0; cards.isArray() && i < cards.size(); i++) {
+            validateCard(cards.get(i), "cards[" + i + "]", problems, warnings);
+        }
+        JsonNode actions = answer.path("systemActions");
+        if (actions.isArray()) {
+            validateActions(actions, "systemActions", problems, warnings);
+        } else if (isPresent(actions)) {
+            problems.add("\"systemActions\" is not an array");
+        }
     }
 
     /** Whether a masked summary may be over the limit or not: what is left of it is within. */

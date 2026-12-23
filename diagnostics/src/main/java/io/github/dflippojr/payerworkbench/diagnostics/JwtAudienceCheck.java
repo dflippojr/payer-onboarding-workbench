@@ -59,8 +59,7 @@ public final class JwtAudienceCheck implements DiagnosticCheck {
                         exchange.status() == 401).ifPresent(findings::add);
             } else if (exchange.status() == 401 && citesAudience(exchange)) {
                 findings.add(otherAudienceExpected(exchange, jwt, target));
-            } else if (exchange.status() == 401 && (Masked.mayHideWords(errorText(exchange))
-                    || Masked.toTheEnd(challenge(exchange)))) {
+            } else if (exchange.status() == 401 && reasonMasked(exchange)) {
                 notJudged.add(Support.describe(exchange));
             } else if (Support.isSuccess(exchange.status())) {
                 verified.add(target);
@@ -176,6 +175,14 @@ public final class JwtAudienceCheck implements DiagnosticCheck {
             AuthChallenge.param(challenges, name).ifPresent(said::add);
         }
         return String.join("\n", said);
+    }
+
+    /** Whether the reason may name the audience where it was masked, or in a description the mask took with it. */
+    private static boolean reasonMasked(HttpExchange exchange) {
+        String challenge = challenge(exchange);
+        return Masked.mayHideWords(errorText(exchange)) || Masked.toTheEnd(challenge)
+                && AuthChallenge.param(AuthChallenge.parse(challenge), "error_description")
+                        .filter(description -> !description.isBlank()).isEmpty();
     }
 
     private static String challenge(HttpExchange exchange) {

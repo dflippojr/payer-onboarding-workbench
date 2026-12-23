@@ -48,8 +48,7 @@ public final class LatencyCheck implements DiagnosticCheck {
             Duration latency = exchange.latency();
             boolean timedOut = !exchange.responded() && namesTimeout(exchange.transportError());
             if (!exchange.responded() && !timedOut) {
-                if (Masked.mayHideWords(exchange.transportError())
-                        && TlsHandshakeCheck.classify(exchange.transportError(), false) == null) {
+                if (TlsHandshakeCheck.causeMasked(exchange.transportError())) {
                     notJudged.add(Support.describe(exchange));
                 }
                 continue;
