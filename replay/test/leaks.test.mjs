@@ -1246,7 +1246,7 @@ const SEPARATOR_CLASS_GRIDS = {
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
   assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
-    'member-boundary-name-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
+    'member-boundary-name-grid', 'prose-key-line-end-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [199_786, 195_487]);
 });
@@ -1466,6 +1466,11 @@ const HOSTILE = {
   'quotes and backslashes after a masked prose value': n => `client_secret: ${MASK} ${'\\\\\\" '.repeat(n / 5)}`,
   'quotes and commas after masked prose values': n => `password: ${MASK}",`.repeat(n / 22),
   'tails a mask would join to the next key': n => `password: ${MASK};x;`.repeat(n / 23),
+  'prose keys only a decoding shows, with quotes behind their masks': n => `(\\u0070assword: ${MASK}" `.repeat(n / 28),
+  'prose keys only a decoding shows, before a cut': n => `${`(\\u0070assword: ${MASK}" `.repeat(n / 28)}{"secret": "x`,
+  'prose keys only a decoding shows, before values held out': n => '(\\u0070assword: see {"a":1}\n'.repeat(n / 28),
+  'prose keys only a decoding shows, before backslash runs': n => `(\\u0070assword: see ${'\\'.repeat(100)}\n`.repeat(n / 122),
+  'a long run of spaces inside a prose key\'s value': n => `password: see${' '.repeat(n)}the docs`,
   'embedded values': n => 'log {"a":1} '.repeat(n / 12),
   'broken starts before masked keys': n => `{"password":"${MASK}" `.repeat(n / 25),
   'strings that spell kty': n => JSON.stringify(Array.from({ length: n / 30 }, (_, i) => ({ a: `kty${i}`, d: MASK }))),
@@ -1765,6 +1770,83 @@ test('flags a secret key in prose whose name spells s with the long s exactly wh
   }
   assert.deepEqual(shapeEntryPoints(`Rotate the pa${longS}${longS}word: once a year.`), [false, false, false, false, false]);
   assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong`);
+});
+
+/** The credentials of the prose key end grid all start so; none of its other words does. */
+const END_TOKEN = 'gr1d-Synth.';
+
+/** `text` in each carrier its line may sit in one level up, as RedactorCredentialShapeTest.endCarriers builds them. */
+function endCarriers(text) {
+  const json = JSON.stringify({ note: text });
+  const listed = `[0,${JSON.stringify(text)}]`;
+  let nested = `${listed} end`;
+  for (let level = 0; level < 8; level++) nested = JSON.stringify({ n: nested });
+  return [text, json, JSON.stringify({ body: json }), `body ${json} end`, `body [0,${JSON.stringify(text)},{"id":7,"id":8}] end`,
+    `body ${JSON.stringify(listed).slice(1, -1)} end`, nested, `{"x" ${json}`];
+}
+
+/**
+ * The crossed grid of where a prose key's value and its masked tail end (RedactorCredentialShapeTest.proseKeyEndCases
+ * generates the same texts): the key x its value x what follows it x how its line ends.
+ */
+function proseKeyEndCases() {
+  const afters = ['', '" read on'];
+  for (const quote of ['"', '\\"', '\\u0022']) for (const punctuation of [',', ':', '}']) afters.push(`${quote}${punctuation}${END_TOKEN}72`);
+  const cases = [];
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ']) {
+    for (const value of ['', MASK, `"${MASK}"`, 'read the guide', `${END_TOKEN}71`]) {
+      for (const after of afters) {
+        for (const ending of ['\nread on', ` {"refresh_token": "${END_TOKEN}73`, ` \\u007b"refresh_token": "${END_TOKEN}73`,
+          ` secret: ${END_TOKEN}74`]) cases.push(key + value + after + ending);
+      }
+    }
+  }
+  return cases;
+}
+
+/** The grid's inputs with the verdict of every entry point on each, read once for the tests below. */
+const proseKeyEndVerdicts = (() => {
+  let known;
+  return () => (known ??= proseKeyEndCases().flatMap(endCarriers).map(input => [input, shapeEntryPoints(input)]));
+})();
+
+test('flags every credential on a prose key\'s line, whatever quote stands before it, on every reading and in every carrier', () => {
+  const read = proseKeyEndVerdicts();
+  assert.equal(read.length, 2 * 5 * 11 * 4 * 8);
+  const missed = read.filter(([input, verdicts]) => input.includes(END_TOKEN) && !verdicts.every(Boolean)).map(([input]) => input);
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} of ${read.length} inputs not flagged at every entry point`);
+});
+
+test('flags a credential under a key only a decoding shows in JSON that reads but is not judged as a value', () => {
+  const missed = endCarriers(`conf \\u0028id_token: ${END_TOKEN}71`).slice(4, 7).filter(input => !shapeEntryPoints(input).every(Boolean));
+  assert.deepEqual(missed, []);
+});
+
+test('accepts a masked value and prose behind a quote on a prose key\'s line in the string that holds it', () => {
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ', 'conf\\u2028id_token: ']) {
+    for (const line of [`${key}${MASK}" read on`, `${key}"${MASK}" read on`, `${key}"${MASK}"\\\\n`, `${key}'${MASK}'\\\\n.`]) {
+      for (const text of endCarriers(line).slice(0, 3)) assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+    }
+  }
+});
+
+test('ends a prose key\'s value and its masked tail as the Redactor does: flags what it masks, accepts what it writes', () => {
+  const pairs = grid('prose-key-line-end-grid');
+  const read = proseKeyEndVerdicts();
+  assert.deepEqual(pairs.map(([input]) => input), read.map(([input]) => input), 'the committed grid holds the generated inputs');
+  const wrong = [];
+  for (const [i, [input, out]] of pairs.entries()) {
+    const verdicts = read[i][1];
+    if (out.includes(END_TOKEN)) wrong.push(`credential kept: ${out}`);
+    const kept = out === canonical(input);
+    if (!kept && !verdicts.every(Boolean)) wrong.push(`masked and not flagged: ${input}`);
+    // Past the level bound the check counts any bracket, the mask's own too, as a JSON-looking start, and so any secret
+    // key after one: it is stricter there than the Redactor, on a line it leaves as on one it masked.
+    if (i % 8 === 6) continue;
+    if (kept && verdicts.some(Boolean)) wrong.push(`left and flagged: ${input}`);
+    if (shapeEntryPoints(out).some(Boolean)) wrong.push(`output flagged: ${out}`);
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong of ${pairs.length}`);
 });
 
 test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
