@@ -100,7 +100,11 @@
     {"id": "json-secret-nested-three-levels", "rule": "NESTED_SECRET_FIELD", "input": "{\"body\":\"{\\\"body\\\":\\\"{\\\\\\\"body\\\\\\\":\\\\\\\"{\\\\\\\\\\\\\\\"client_id\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"app\\\\\\\\\\\\\\\",\\\\\\\\\\\\\\\"clientSecret\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"FAKE-nested3-secret-0107\\\\\\\\\\\\\\\"}\\\\\\\"}\\\"}\"}", "secrets": ["FAKE-nested3-secret-0107"]},
     {"id": "json-secret-unicode-escaped-quotes", "rule": "NESTED_SECRET_FIELD", "input": "{\"body\":\"{\\u0022client-secret\\u0022:\\u0022FAKE-u0022-secret-0108\\u0022}\"}", "secrets": ["FAKE-u0022-secret-0108"]},
     {"id": "json-secret-unicode-escaped-quotes-top-level", "rule": "NESTED_SECRET_FIELD", "input": "{\\u0022access_token\\u0022:\\u0022FAKE-u0022-top-token-0109\\u0022}", "secrets": ["FAKE-u0022-top-token-0109"]},
-    {"id": "json-secret-nested-mixed-quote-escapes", "rule": "NESTED_SECRET_FIELD", "input": "{\"body\":\"{\\\"body\\\":\\\"{\\\\u0022client\\\\\\\\u005fsecret\\\\u0022:\\\\u0022FAKE-mixed-nested-secret-0110\\\\u0022}\\\"}\"}", "secrets": ["FAKE-mixed-nested-secret-0110"]}
+    {"id": "json-secret-nested-mixed-quote-escapes", "rule": "NESTED_SECRET_FIELD", "input": "{\"body\":\"{\\\"body\\\":\\\"{\\\\u0022client\\\\\\\\u005fsecret\\\\u0022:\\\\u0022FAKE-mixed-nested-secret-0110\\\\u0022}\\\"}\"}", "secrets": ["FAKE-mixed-nested-secret-0110"]},
+    {"id": "label-then-number-in-a-list", "rule": "LABEL_VALUE", "input": "{\"rows\":[[\"Password:\",90000000111]],\"text\":\"line line\"}", "secrets": ["90000000111"]},
+    {"id": "label-then-string-in-a-list", "rule": "LABEL_VALUE", "input": "[\"client_secret: \",\"FAKE-label-value-0112\"]", "secrets": ["FAKE-label-value-0112"]},
+    {"id": "label-as-a-member-name", "rule": "LABEL_VALUE", "input": "{\"form\":{\"API_Key:\":\"FAKE-label-value-0113\"}}", "secrets": ["FAKE-label-value-0113"]},
+    {"id": "label-spelled-in-escapes", "rule": "LABEL_VALUE", "input": "[\"p\\\\u0061ssword: \\\\\",90000000114]", "secrets": ["90000000114"]}
   ],
   "harmless": [
     {"id": "prose-bearer", "rule": "PROSE_WORD", "input": "missing bearer token"},
@@ -139,7 +143,9 @@
     {"id": "token-dpop-escaped-line-break", "rule": "AUTH_SCHEME", "input": "{\"m\":\"issue a token\\n2 times per hour; DPoP\\u000Aproof-v2 required\"}"},
     {"id": "challenge-after-escaped-separator", "rule": "AUTH_SCHEME", "input": "{\"h\":\"Bearer\\trealm=\\\"synthetic\\\", error=\\\"invalid_token\\\"\",\"b\":\"Basic\\u0020realm=\\\"synthetic-payer\\\"\"}"},
     {"id": "prose-bearer-escaped-form-feed", "rule": "PROSE_WORD", "input": "{\"m\":\"Missing bearer\\ftoken\"}"},
-    {"id": "token-dpop-escaped-form-feed", "rule": "AUTH_SCHEME", "input": "{\"m\":\"issue a token\\f2 times per hour; DPoP\\u000Cproof-v2 required\"}"}
+    {"id": "token-dpop-escaped-form-feed", "rule": "AUTH_SCHEME", "input": "{\"m\":\"issue a token\\f2 times per hour; DPoP\\u000Cproof-v2 required\"}"},
+    {"id": "label-then-prose", "rule": "LABEL_VALUE", "input": "{\"rows\":[[\"Password:\",\"required\"],[\"Secret:\",\"must be set.\"]]}"},
+    {"id": "label-with-its-own-value", "rule": "LABEL_VALUE", "input": "[\"password: required\",\"x-0115\",\"Username:\",\"x-0116\"]"}
   ],
   "headers": [
     {"name": "Authorization", "value": "Bearer FAKE-header-bearer-0022", "secrets": ["FAKE-header-bearer-0022"]},

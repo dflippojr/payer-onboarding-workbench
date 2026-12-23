@@ -128,6 +128,11 @@ Keep the app's JWKS endpoint on loopback HTTP: it serves only the public JWT ver
 - **`workbench-core/src/test/resources/redaction-corpus.json` is the contract between `Redactor.java` and `replay/test/invariants.mjs`.** `RedactorCorpusTest` and `replay/test/leaks.test.mjs` both run every entry, so a rule or field name that only one side handles fails CI. A new redaction rule gets its first test there, as an entry per shape plus a harmless near-miss. Every entry is synthetic and obviously fake.
 - **`scannerOnly` marks a known gap.** JSON embedded in a JSON string (`\"access_token\":\"…\"`) is flagged by the scanner but not masked by `Redactor`, which sees recorded bodies before they are escaped into a report. The Java test pins that `Redactor` leaves such an entry alone, so closing the gap forces the flag to be removed.
 
+### A label and its value in two values
+
+- **The redaction reads a label and its value across two values of a list or a member.** A label is a string or member name that ends, as spelled or at a decoding of its escapes, in a secret key with nothing behind the colon but separators, quotes and backslashes. Its value is the next item of the list, or the member's own value, and only that one value is masked. `Redactor.endsInAKey` and `endsInAKey` in `replay/test/invariants.mjs` are the same rule; the corpus (`LABEL_VALUE`) and `label-value-grid` hold both sides to it.
+- **What counts as a value.** A number, and a string that is not the mask, blank or plain prose words. Plain prose words are the ones a key's value in its own string may be: every word is 1 to 15 ASCII letters, then only periods or closing parentheses, with spaces or tabs between the words. When in doubt the value is masked, so `8 to 64 characters` beside `Password:` is the mask and `required` stays.
+
 ## The HL7 FHIR Validator as an outside judge (#170)
 
 - **Validator 7.0.2, the same release fhir-crd-router pins.** It is less than two weeks old. It was chosen so both repos judge with one validator release and a bump touches both. The jar's SHA-256 is pinned in `scripts/hl7-validator.env`. The CRD package's dependencies resolve on the first `warm` and are then frozen in the cache, which is keyed by that file.

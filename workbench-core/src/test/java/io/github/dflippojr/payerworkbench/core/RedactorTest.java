@@ -2307,7 +2307,7 @@ class RedactorTest {
     }
 
     /**
-     * The Redactor's outputs for every text and harmless entry of the shared corpus, for the seeded fuzz corpus and for
+     * The Redactor's outputs for every text and harmless entry of the shared corpus but a label's value, for the seeded fuzz corpus and for
      * its seeded credential-claim family ({@link FuzzCorpus}), committed as the agreement grid: replay/test/leaks.test.mjs runs the scanner over each output
      * (#377 criterion 2).
      */
@@ -2320,6 +2320,10 @@ class RedactorTest {
         List<String[]> pairs = new ArrayList<>();
         for (String section : List.of("text", "harmless")) {
             for (JsonNode entry : corpus.get(section)) {
+                // A label's value has a grid of its own, label-value-grid (LabelValueTest).
+                if (section.equals("text") && entry.get("rule").asString().equals("LABEL_VALUE")) {
+                    continue;
+                }
                 String input = entry.get("input").asString();
                 pairs.add(new String[] {input, Redactor.redact(input)});
             }
@@ -2332,7 +2336,7 @@ class RedactorTest {
         for (String input : FuzzCorpus.textsWithClaims(406, 2_000)) {
             pairs.add(new String[] {input, Redactor.redact(input)});
         }
-        assertEquals(135 + 5_000 + 2_000, pairs.size());
+        assertEquals(137 + 5_000 + 2_000, pairs.size());
         assertScannerGrid("agreement-grid", pairs);
     }
 

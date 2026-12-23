@@ -46,7 +46,7 @@ for (const e of corpus.harmlessHeaders) {
 test('holds every corpus entry it was written against', () => {
   // A corpus that shrinks would pass the loops above with fewer tests.
   assert.deepEqual([corpus.text.length, corpus.harmless.length, corpus.headers.length, corpus.harmlessHeaders.length],
-    [99, 36, 10, 2]);
+    [103, 38, 10, 2]);
 });
 
 // What the Redactor once left behind for a corpus case is a leak to the check, which stays stricter than the Redactor
@@ -1192,7 +1192,7 @@ function embeddedCanonical(text, level) {
  * masking, fails here and not only in RedactorTest.
  */
 const GRIDS = {
-  'agreement-grid': [7135, 6214],
+  'agreement-grid': [7137, 6214],
   'escape-chain-grid': [6765, 6765],
   'fail-closed-grid': [20690, 20690],
   'generic-separator-level-case-grid': [2560, 2560],
@@ -1219,6 +1219,7 @@ const GRIDS = {
   'generic-separator-pin-grid': [57, 54],
   'jwk-search-budget-grid': [1500, 1383],
   'jwk-spelling-grid': [6946, 6946],
+  'label-value-grid': [5600, 5600],
 };
 
 /**
@@ -1248,7 +1249,7 @@ test('judges every committed scanner grid', () => {
   assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
     'member-boundary-name-grid', 'prose-key-line-end-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
-  assert.deepEqual(totals, [199_786, 195_487]);
+  assert.deepEqual(totals, [205_388, 201_087]);
 });
 
 for (const [name, [rows, masked]] of Object.entries(GRIDS)) {
@@ -1396,7 +1397,7 @@ test('one choke point: every entry point gives the same verdict on every grid ro
     const { text } = build(c, placed(c));
     if (text !== null && !judge(text)) differ.push(`generated secret accepted: ${describeCase(c)}`);
   }
-  assert.ok(judged > 2 * 199_786, `${judged} texts judged`);
+  assert.ok(judged > 2 * 205_388, `${judged} texts judged`);
   assert.ok(asFileOnly <= 60, `${asFileOnly} texts accepted as a file of accepted strings`);
   assert.deepEqual(differ.slice(0, 5), [], `${differ.length} texts on which the entry points differ or are wrong`);
 });
@@ -1411,12 +1412,12 @@ test('one choke point: the header list of masked values is the only thing a bund
 });
 
 test('accepts the Redactor\'s output for the corpus and the seeded fuzz corpus, also as a bundle file holds it', () => {
-  // The agreement grid: the Redactor's output for every text and harmless corpus entry (135), 5,000 seeded fuzz texts
+  // The agreement grid: the Redactor's output for every text and harmless corpus entry but a label's value (137), 5,000 seeded fuzz texts
   // and 2,000 with credential claims in their JWTs (RedactorTest.recordsItsOutputsForTheCorpusAndTheFuzzCorpus...).
   // Zero flags (the goal #377 moved to this stage), as a recorded string and inside a bundle file's structure; and
   // every raw input the Redactor masks is flagged in a bundle file as well.
   const pairs = grid('agreement-grid');
-  assert.equal(pairs.length, 135 + 5_000 + 2_000);
+  assert.equal(pairs.length, 137 + 5_000 + 2_000);
   const wrong = [];
   for (const [input, out] of pairs) {
     if (findJsonLeaks({ steps: [{ details: { exchanges: [{ responseBody: out }] } }] }).length > 0) wrong.push(`output: ${out}`);
@@ -1433,6 +1434,85 @@ test('the grid check fails for a masked row left unflagged and for a flagged out
   assert.deepEqual(findTextLeaks(out), []);
   // The input holds what the output lost: judging the pair the wrong way round finds a flagged "output".
   assert.ok(findTextLeaks(input).length > 0 && canonical(out) === out);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A label and its value in two values: a string or member name that ends in a secret key with nothing behind it, and the
+// next item of the list or the member's own value. LabelValueTest holds the Redactor to the same rule.
+
+const LABELS = ['Password:', 'client_secret: ', 'row 7 id_token:', "'api_key':", 'Secret :\u00a0', 'password:\n',
+  'p\\u0061ssword:', '"password:"'];
+/** Each place a label and its value stand in. */
+const labelled = (label, value) => [[label, value], [1, label, value, 'line line'], { rows: [['a', 2], [label, value]] },
+  { [label]: value }, [{ form: { [label]: value } }, 3]];
+/** A value at every entry point: as a text, held in JSON and in prose, and as a bundle file's own structure. */
+const labelledVerdicts = value => {
+  const text = JSON.stringify(value);
+  return [findTextLeaks(text), findTextLeaks(JSON.stringify({ body: text })), findTextLeaks(`got ${text} end`),
+    findJsonLeaks({ responseBody: text }), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
+    findJsonLeaks({ details: value }), findJsonLeaks({ evidence: [`lead\n${text}\ntail`] })].map(leaks => leaks.length > 0);
+};
+
+test('flags a number or a string that is no prose beside a label, at every entry point', () => {
+  const missed = [];
+  for (const label of [...LABELS, 'password: \\', 'p\\u0061ssword: \\', 'password: "']) {
+    for (const value of [7731905512, -7731905512, 'tok3n-synth.42', ' tok3n-synth ', 'read the tok3n-synth', 'read\ntok3n-synth',
+      '{"a":"tok3n-synth"}', `Bearer ${MASK}`]) {
+      for (const place of labelled(label, value)) {
+        for (const other of ['line line', 'one\ntwo']) {
+          const tree = { t: place, text: other };
+          if (!labelledVerdicts(tree).every(Boolean)) missed.push(`${labelledVerdicts(tree)}: ${JSON.stringify(tree)}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} missed`);
+});
+
+test('reads a string that still decodes after the last level as a label, and one at the bound as text', () => {
+  const atTheBound = `x \\${'u005c'.repeat(32)}`;
+  const beside = label => checks(JSON.stringify([label, 'tok3n-synth.42'])).includes('value beside a label');
+  assert.deepEqual([beside(atTheBound), beside(`${atTheBound}u005c`)], [false, true]);
+});
+
+test('accepts the mask, blank, prose, a literal, a list or an object beside a label, and any value beside a string that is none', () => {
+  const wrong = [];
+  const judge = (label, value) => {
+    for (const place of labelled(label, value)) {
+      if (labelledVerdicts({ t: place, text: 'one\ntwo' }).some(Boolean)) wrong.push(JSON.stringify(place));
+    }
+  };
+  for (const label of LABELS) {
+    for (const value of [MASK, '', '  ', 'required', 'Must be set by you.', ' required\n', true, false, null, [7], { a: 7 }]) judge(label, value);
+  }
+  for (const label of ['Username:', 'the password', 'Password hint:', 'passwords:', `password: ${MASK}`, 'password: read on']) {
+    for (const value of [7731905512, 'tok3n-synth.42']) judge(label, value);
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong`);
+});
+
+test('reads labels in work that grows with their length: eight times the text, far less than 64 times the work', () => {
+  const shapes = {
+    'labels and values': n => `[${'"password:",'.repeat(n / 12)}0]`,
+    'a label before a long blank': n => `["password:${' '.repeat(n)}",7]`,
+    'a label before a run of backslashes': n => `["password:${'\\\\'.repeat(n / 2)}",7]`,
+    'keys before a colon': n => `["${'password '.repeat(n / 9)}:",7]`,
+    'a long prose value': n => `["password:","${'word '.repeat(n / 5)}"]`,
+    'a long blank before a value': n => `["password:","${' '.repeat(n)}x"]`,
+  };
+  const time = text => Math.min(...Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    findTextLeaks(text);
+    return performance.now() - start;
+  }));
+  const slow = [];
+  for (const [shape, make] of Object.entries(shapes)) {
+    time(make(50_000));
+    const [small, large] = [time(make(50_000)), time(make(400_000))];
+    // Below a few milliseconds the timer, not the work, decides the ratio.
+    if (large > 20 && large / small > 24) slow.push(`${shape}: ${small.toFixed(1)} ms, then ${large.toFixed(1)} ms`);
+  }
+  assert.deepEqual(slow, []);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

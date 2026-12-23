@@ -44,6 +44,9 @@ import tools.jackson.core.json.JsonFactory;
  *       each string of an array that holds only such strings, as a header's values; {@code null} stays {@code null};
  *   <li>in an object with a {@code kty} member (a JWK) the value of each {@link Redactor#JWK_PRIVATE_MEMBERS} member
  *       is the mask, also {@code null} kept;
+ *   <li>a number or a string beside a label, a string or member name that ends in a secret key with nothing behind it
+ *       ({@link Redactor#endsInAKey}), is the mask unless it is blank or prose ({@link Redactor#isLabelledSecret}): the
+ *       item after the string in its array, or the member's own value;
  *   <li>every other string, and every member name, is decoded and redacted again: a string that is itself one JSON
  *       value takes this path one level deeper, down to {@link #MAX_LEVELS}, and any other string goes to the text
  *       engine, which then reads it without the escape spellings the parser removed.
@@ -1249,9 +1252,11 @@ final class JsonRedaction {
                 && (container.kty() || container.members().stream().anyMatch(m -> KTY.equals(m.name())));
         List<Member> members = new ArrayList<>(container.members().size());
         Names names = container.object() ? new Names() : null;
+        String before = null;
         for (Member member : container.members()) {
             if (!container.object()) {
-                members.add(new Member(null, null, null, redact(member.value(), level)));
+                members.add(new Member(null, null, null, redactBeside(before, member.value(), level)));
+                before = member.value() instanceof Scalar scalar && scalar.string() ? scalar.text() : null;
                 continue;
             }
             String name = member.name();
@@ -1268,7 +1273,7 @@ final class JsonRedaction {
                 checkMaskedValue(member.value(), level);
                 value = maskPrivate(member.value());
             } else {
-                value = redact(member.value(), level);
+                value = redactBeside(name, member.value(), level);
             }
             String redactedName = redactString(name, level);
             if (!names.add(redactedName)) {
@@ -1278,6 +1283,29 @@ final class JsonRedaction {
             members.add(new Member(member.lead(), redactedName, null, value));
         }
         return new Container(container.lead(), container.object(), members, container.closeLead(), false);
+    }
+
+    /**
+     * {@code value} redacted at level {@code level}, beside {@code before}: the string before it in its array, or its
+     * member's name, as the text spells it once decoded and before it is redacted itself; {@code null} if there is none.
+     * A number, or a string that may be a credential ({@link Redactor#isLabelledSecret}), is the mask if {@code before} is
+     * a label ({@link Redactor#endsInAKey}). A boolean, {@code null}, an object and an array are read as anywhere else.
+     */
+    private static Node redactBeside(String before, Node value, int level) {
+        if (before == null || !(value instanceof Scalar scalar)
+                || !(scalar.string() ? Redactor.isLabelledSecret(scalar.text()) : isNumber(scalar))
+                || !Redactor.endsInAKey(before)) {
+            return redact(value, level);
+        }
+        checkMaskedValue(value, level);
+        Redactor.met();
+        return Scalar.masked(value.lead(), Redactor.MASK);
+    }
+
+    /** Whether {@code scalar}, no string, is a number: the only one whose text starts with a digit or a minus sign. */
+    private static boolean isNumber(Scalar scalar) {
+        char first = scalar.text().charAt(0);
+        return first == '-' || (first >= '0' && first <= '9');
     }
 
     /**

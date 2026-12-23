@@ -42,7 +42,8 @@ import java.util.stream.Collectors;
  * value, including an object such as a private JWK, also in JSON nested in JSON strings at any
  * depth and in JSON whose quotes are spelled {@code \\u0022}; see {@link #isSecretField(String)}; a form key also
  * spelled with percent escapes, {@code client%5Fsecret}), and the value of such a name used as a key in prose,
- * YAML-style or between single quotes ({@code client_secret: value}, {@link #PROSE_KEY}). The value of a
+ * YAML-style or between single quotes ({@code client_secret: value}, {@link #PROSE_KEY}); where such a key ends a JSON
+ * string or member name, its value is the next item of the list or the member's own ({@link #endsInAKey}). The value of a
  * credential header ({@link #isSensitiveHeader(String)}, such as {@code Cookie}) is
  * masked in a header map, in a {@code Name: value} line of free text and in a JSON field
  * of that name; in all three an {@code Authorization}-style value keeps its first word only if it is one of
@@ -1134,6 +1135,69 @@ public final class Redactor {
             end--;
         }
         return words.substring(0, end);
+    }
+
+    /**
+     * Whether {@code text}, a string or a member name of a JSON value, is a label: as spelled or at a decoding of its JSON
+     * escapes ({@link JsonRedaction#unescaped}) it ends in a secret key in prose ({@link #PROSE_KEY}) with nothing behind
+     * the colon but {@link #SEPARATOR_CHARACTERS}, quotes and backslashes. Its value is then the next one: the item after
+     * the string, or the member's own value ({@link #isLabelledSecret}). A text whose escapes still decode after
+     * {@link JsonRedaction#MAX_KEY_LEVELS} levels counts as one. The same rule as {@code endsInAKey} in the replay check
+     * (replay/test/invariants.mjs).
+     *
+     * <p>Only a text whose last character before that tail is a colon is searched for a key, so each decoding is read a
+     * constant number of times.
+     */
+    static boolean endsInAKey(String text) {
+        String pass = text;
+        for (int level = 0; pass != null && level <= JsonRedaction.MAX_KEY_LEVELS; level++) {
+            int end = pass.length();
+            while (end > 0 && isNoValue(pass.codePointBefore(end))) {
+                end -= Character.charCount(pass.codePointBefore(end));
+            }
+            if (end > 0 && pass.charAt(end - 1) == ':') {
+                Matcher key = PROSE_KEY.matcher(pass);
+                while (key.find()) {
+                    // The separators behind a key's colon hold no colon, so a match that reaches this one ends in it.
+                    if (key.end() >= end) {
+                        return true;
+                    }
+                }
+            }
+            pass = JsonRedaction.unescaped(pass);
+        }
+        return pass != null;
+    }
+
+    /** Whether {@code c} behind a key is no value: a quote, a backslash or one of {@link #SEPARATOR_CHARACTERS}. */
+    private static boolean isNoValue(int c) {
+        return c == '"' || c == '\'' || c == '\\' || isSeparator(c);
+    }
+
+    /** Whether {@code c} is one of {@link #SEPARATOR_CHARACTERS}. */
+    private static boolean isSeparator(int c) {
+        return switch (Character.getType(c)) {
+            case Character.SPACE_SEPARATOR, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR, Character.FORMAT,
+                    Character.CONTROL -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether {@code value}, the string a label ({@link #endsInAKey}) names, may be a credential: anything but the mask, a
+     * blank string and plain prose words, which are the words a key's value in its own string may be ({@link #keepsWords}),
+     * read without the separators around them. When in doubt it may.
+     */
+    static boolean isLabelledSecret(String value) {
+        int from = 0;
+        int end = value.length();
+        while (from < end && isSeparator(value.codePointAt(from))) {
+            from += Character.charCount(value.codePointAt(from));
+        }
+        while (end > from && isSeparator(value.codePointBefore(end))) {
+            end -= Character.charCount(value.codePointBefore(end));
+        }
+        return !value.equals(MASK) && !keepsWords(value.substring(from, end));
     }
 
     /** Whether {@code words} is blank or prose: every word in it one {@link #PROSE_WORD} reads. */

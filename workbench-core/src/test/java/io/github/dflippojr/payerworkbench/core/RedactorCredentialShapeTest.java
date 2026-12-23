@@ -517,25 +517,39 @@ class RedactorCredentialShapeTest {
         return cases;
     }
 
+    /** {@code text} as it is, held in JSON once and twice, and held once inside prose. */
+    private static List<String> besideCarriers(String text) {
+        String held = JSON.writeValueAsString(Map.of("body", text));
+        return List.of(text, held, JSON.writeValueAsString(Map.of("note", held)), "got " + held + " end");
+    }
+
     /** The credential of {@link #besideAStringCases}: a number, so that it can stand outside a string. */
     private static final String BESIDE = "4410273866";
 
     @Test
     void aKeyWithNoValueInItsOwnStringIsJudgedByWhatStandsBesideThatString() {
-        List<String> texts = new ArrayList<>();
-        for (String text : besideAStringCases()) {
-            String held = JSON.writeValueAsString(Map.of("body", text));
-            texts.addAll(List.of(text, held, JSON.writeValueAsString(Map.of("note", held)), "got " + held + " end"));
-        }
+        // A number that is the next item of the list or the member's own value is the label's value: it alone is the mask
+        // (LabelValueTest). Anything else beside the string makes the whole text the mask.
+        List<String> cases = besideAStringCases();
         List<String> wrong = new ArrayList<>();
-        for (String text : texts) {
-            String out = Redactor.redact(text);
-            if (!Redactor.MASK.equals(out)) {
-                wrong.add(JSON.writeValueAsString(List.of(text, out)));
+        int rows = 0;
+        int alone = 0;
+        for (int i = 0; i < cases.size(); i++) {
+            String text = cases.get(i);
+            boolean labelled = List.of(0, 1, 2, 4).contains(i % 8);
+            List<String> texts = besideCarriers(text);
+            List<String> masked = besideCarriers(text.replace(BESIDE, "\"" + Redactor.MASK + "\""));
+            for (int carrier = 0; carrier < texts.size(); carrier++) {
+                String out = Redactor.redact(texts.get(carrier));
+                rows++;
+                alone += labelled ? 1 : 0;
+                if (!(labelled ? Canonical.of(masked.get(carrier)) : Redactor.MASK).equals(out)) {
+                    wrong.add(JSON.writeValueAsString(List.of(texts.get(carrier), out)));
+                }
             }
         }
-        assertEquals(5 * 3 * 8 * 4, texts.size());
-        assertNoneWrong(wrong, texts.size());
+        assertEquals(List.of(5 * 3 * 8 * 4, 5 * 3 * 4 * 4), List.of(rows, alone));
+        assertNoneWrong(wrong, rows);
     }
 
     @Test
