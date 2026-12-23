@@ -345,6 +345,154 @@ class RedactorCredentialShapeTest {
         RedactorTest.assertScannerGrid("prose-key-long-s-grid", pairs);
     }
 
+    /** The credentials of the prose key end grid all start so; none of its other words does. */
+    private static final String END_TOKEN = "gr1d-Synth.";
+
+    /** A JSON array of a number and {@code text}: JSON that reads, though its start does not look like JSON. */
+    private static String listed(String text) {
+        return "[0," + JSON.writeValueAsString(text) + "]";
+    }
+
+    /**
+     * {@code text} in each carrier its line may sit in one level up: plain; in a JSON string that reads, alone, held in
+     * JSON again and embedded in prose; in JSON that reads but is not redacted on the tree (its neighbour repeats a name,
+     * its quotes are escaped, it is past the level bound); and behind a JSON-looking start that does not read.
+     */
+    private static List<String> endCarriers(String text) {
+        List<String> all = new ArrayList<>(carriers(text));
+        String json = all.get(1);
+        all.add("body " + json + " end");
+        all.add("body [0," + JSON.writeValueAsString(text) + ",{\"id\":7,\"id\":8}] end");
+        all.add("body " + escaped(listed(text)) + " end");
+        String nested = listed(text) + " end";
+        for (int level = 0; level < JsonRedaction.MAX_LEVELS; level++) {
+            nested = JSON.writeValueAsString(Map.of("n", nested));
+        }
+        all.add(nested);
+        all.add("{\"x\" " + json);
+        return all;
+    }
+
+    /** {@code text} with JSON's own escapes, as it stands between the quotes of a JSON string. */
+    private static String escaped(String text) {
+        String quoted = JSON.writeValueAsString(text);
+        return quoted.substring(1, quoted.length() - 1);
+    }
+
+    /**
+     * The crossed grid of where a prose key's value and its masked tail end: a key as spelled or one only a decoding of a
+     * {@code \\u} escape shows; its value blank, the mask, a quoted mask, prose or a credential; nothing after it, a quote
+     * and prose, or a quote (plain, escaped or a {@code \\u} escape), a punctuation mark and a credential; and the line
+     * ending at a line break, at a JSON-looking start that does not read, at one only a decoding shows, or at the next
+     * secret key. replay/test/leaks.test.mjs generates the same texts.
+     */
+    static List<String> proseKeyEndCases() {
+        List<String> afters = new ArrayList<>(List.of("", "\" read on"));
+        for (String quote : List.of("\"", "\\\"", "\\u0022")) {
+            for (String punctuation : List.of(",", ":", "}")) {
+                afters.add(quote + punctuation + END_TOKEN + "72");
+            }
+        }
+        List<String> cases = new ArrayList<>();
+        for (String key : List.of("conf (id_token: ", "conf \\u0028id_token: ")) {
+            for (String value : List.of("", Redactor.MASK, "\"" + Redactor.MASK + "\"", "read the guide", END_TOKEN + "71")) {
+                for (String after : afters) {
+                    for (String ending : List.of("\nread on", " {\"refresh_token\": \"" + END_TOKEN + "73",
+                            " \\u007b\"refresh_token\": \"" + END_TOKEN + "73", " secret: " + END_TOKEN + "74")) {
+                        cases.add(key + value + after + ending);
+                    }
+                }
+            }
+        }
+        return cases;
+    }
+
+    /** Each text, redacted, that keeps a credential of the grid or that a second redaction changes. */
+    private static List<String> keptOrUnstable(List<String> texts, List<String[]> pairs) {
+        List<String> wrong = new ArrayList<>();
+        for (String text : texts) {
+            String out = Redactor.redact(text);
+            pairs.add(new String[] {text, out});
+            if (out.contains(END_TOKEN)) {
+                wrong.add("kept: " + JSON.writeValueAsString(List.of(text, out)));
+            } else if (!Redactor.redact(out).equals(out)) {
+                wrong.add("not stable: " + JSON.writeValueAsString(List.of(text, out, Redactor.redact(out))));
+            }
+        }
+        return wrong;
+    }
+
+    @Test
+    void aValueOrMaskedTailThatRunsIntoTheCutIsOneMaskWithIt() {
+        // As spelled: a JSON-looking start that does not read is cut and masked; the value before it runs into that mask.
+        String cut = " {\"refresh_token\": \"" + END_TOKEN + "73";
+        assertNoneWrong(keptOrUnstable(List.of("conf (id_token: " + Redactor.MASK + cut,
+                "conf (id_token: \"" + Redactor.MASK + "\"" + cut, "conf (id_token: read the guide" + cut), new ArrayList<>()), 3);
+    }
+
+    @Test
+    void aQuoteEndsNoValueOfAKeyOnlyADecodingShows() {
+        String after = "\"/" + END_TOKEN + "72";
+        assertNoneWrong(keptOrUnstable(List.of("conf \\u0028id_token: " + Redactor.MASK + after,
+                "conf \\u0028id_token: read" + after), new ArrayList<>()), 2);
+    }
+
+    @Test
+    void aKeyInJsonThatReadsButIsNotRedactedOnTheTreeIsJudgedWhereItStands() {
+        String text = "conf \\u0028id_token: " + END_TOKEN + "71";
+        List<String> carriers = endCarriers(text).subList(4, 7);
+        assertNoneWrong(keptOrUnstable(carriers, new ArrayList<>()), 3);
+    }
+
+    @Test
+    void aCutBehindAKeyOnlyADecodingShowsIsOneMaskWithItsValueInEveryCarrier() {
+        String cut = " {\"refresh_token\": \"" + END_TOKEN + "73";
+        List<String> texts = new ArrayList<>();
+        for (String value : List.of(Redactor.MASK, "\"" + Redactor.MASK + "\"", "read the guide")) {
+            texts.addAll(endCarriers("conf \\u0028id_token: " + value + cut));
+        }
+        assertNoneWrong(keptOrUnstable(texts, new ArrayList<>()), texts.size());
+    }
+
+    @Test
+    void aLineAStringOfItsOwnHoldsIsJudgedInThatStringOnly() {
+        // No credential: the string's own reading keeps the line, so no decoding of the JSON around it may mask it.
+        for (String key : List.of("conf (id_token: ", "conf \\u0028id_token: ", "conf\\u2028id_token: ")) {
+            for (String kept : List.of(key + Redactor.MASK + "\" read on", key + "\"" + Redactor.MASK + "\" read on",
+                    key + "\"" + Redactor.MASK + "\"\\\\n", key + "'" + Redactor.MASK + "'\\\\n.")) {
+                for (String input : carriers(kept)) {
+                    Canonical.assertKept(input);
+                }
+            }
+        }
+    }
+
+    @Test
+    void judgesAKeyOnlyADecodingShowsInEveryPlaceAStringCanStand() {
+        String line = "conf \\u0028id_token: " + END_TOKEN + "71";
+        String quoted = JSON.writeValueAsString(line);
+        String claims = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                ("{\"note\":" + quoted + "}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        List<String> texts = List.of("{\"a\":" + quoted + ",\"b\":1}", "{" + quoted + ":1}", "[" + quoted + ",2]",
+                "[[" + quoted + "]]", quoted, "{\"a\":" + JSON.writeValueAsString("[" + quoted + "]") + "}",
+                "body {\"a\":" + quoted + "} and [" + quoted + "] end", "{\"a\":" + JSON.writeValueAsString("body [" + quoted + "] end") + "}",
+                // Behind a header line that only the decoding shows, whose value ends in a string before the key's.
+                "body [0,\"x\\nCookie: a\"," + quoted + ",{\"id\":7,\"id\":8}] end");
+        assertNoneWrong(keptOrUnstable(texts, new ArrayList<>()), texts.size());
+        assertEquals(Redactor.MASK, Redactor.redact("eyJhbGciOiJub25lIn0." + claims + ".c2ln"));
+        String tree = String.valueOf(Redactor.redactTree(Map.of("a", List.of(line), "b", Map.of(line, 1))));
+        assertEquals(false, tree.contains(END_TOKEN), tree);
+    }
+
+    @Test
+    void endsAProseKeysValueAndItsMaskedTailOneWayOnEveryReadingAndWritesTheGrid() throws Exception {
+        List<String> texts = proseKeyEndCases().stream().flatMap(text -> endCarriers(text).stream()).toList();
+        assertEquals(2 * 5 * 11 * 4 * 8, texts.size());
+        List<String[]> pairs = new ArrayList<>();
+        assertNoneWrong(keptOrUnstable(texts, pairs), texts.size());
+        RedactorTest.assertScannerGrid("prose-key-line-end-grid", pairs);
+    }
+
     @Test
     void masksAFormSecretWhoseKeyIsAnyReadingOfInvalidPercentBytesAndWritesTheGrid() throws Exception {
         // Percent escapes that are no UTF-8 are read every way a decoder may: as the characters of their bytes, as

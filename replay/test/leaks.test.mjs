@@ -1767,6 +1767,71 @@ test('flags a secret key in prose whose name spells s with the long s exactly wh
   assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong`);
 });
 
+/** The credentials of the prose key end grid all start so; none of its other words does. */
+const END_TOKEN = 'gr1d-Synth.';
+
+/** `text` in each carrier its line may sit in one level up, as RedactorCredentialShapeTest.endCarriers builds them. */
+function endCarriers(text) {
+  const json = JSON.stringify({ note: text });
+  const listed = `[0,${JSON.stringify(text)}]`;
+  let nested = `${listed} end`;
+  for (let level = 0; level < 8; level++) nested = JSON.stringify({ n: nested });
+  return [text, json, JSON.stringify({ body: json }), `body ${json} end`, `body [0,${JSON.stringify(text)},{"id":7,"id":8}] end`,
+    `body ${JSON.stringify(listed).slice(1, -1)} end`, nested, `{"x" ${json}`];
+}
+
+/**
+ * The crossed grid of where a prose key's value and its masked tail end (RedactorCredentialShapeTest.proseKeyEndCases
+ * generates the same texts): the key x its value x what follows it x how its line ends.
+ */
+function proseKeyEndCases() {
+  const afters = ['', '" read on'];
+  for (const quote of ['"', '\\"', '\\u0022']) for (const punctuation of [',', ':', '}']) afters.push(`${quote}${punctuation}${END_TOKEN}72`);
+  const cases = [];
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ']) {
+    for (const value of ['', MASK, `"${MASK}"`, 'read the guide', `${END_TOKEN}71`]) {
+      for (const after of afters) {
+        for (const ending of ['\nread on', ` {"refresh_token": "${END_TOKEN}73`, ` \\u007b"refresh_token": "${END_TOKEN}73`,
+          ` secret: ${END_TOKEN}74`]) cases.push(key + value + after + ending);
+      }
+    }
+  }
+  return cases;
+}
+
+test('flags every credential on a prose key\'s line, whatever quote stands before it, on every reading and in every carrier', () => {
+  const inputs = proseKeyEndCases().flatMap(endCarriers);
+  assert.equal(inputs.length, 2 * 5 * 11 * 4 * 8);
+  const missed = inputs.filter(input => input.includes(END_TOKEN) && !shapeEntryPoints(input).every(Boolean));
+  assert.deepEqual(missed.slice(0, 5), [], `${missed.length} of ${inputs.length} inputs not flagged at every entry point`);
+});
+
+test('flags a credential under a key only a decoding shows in JSON that reads but is not judged as a value', () => {
+  const missed = endCarriers(`conf \\u0028id_token: ${END_TOKEN}71`).slice(4, 7).filter(input => !shapeEntryPoints(input).every(Boolean));
+  assert.deepEqual(missed, []);
+});
+
+test('accepts a masked value and prose behind a quote on a prose key\'s line in the string that holds it', () => {
+  for (const key of ['conf (id_token: ', 'conf \\u0028id_token: ', 'conf\\u2028id_token: ']) {
+    for (const line of [`${key}${MASK}" read on`, `${key}"${MASK}" read on`, `${key}"${MASK}"\\\\n`, `${key}'${MASK}'\\\\n.`]) {
+      for (const text of endCarriers(line).slice(0, 3)) assert.deepEqual(shapeEntryPoints(text), [false, false, false, false, false], text);
+    }
+  }
+});
+
+test('ends a prose key\'s value and its masked tail as the Redactor does: flags what it masks, accepts what it leaves', () => {
+  const pairs = grid('prose-key-line-end-grid');
+  assert.deepEqual(pairs.map(([input]) => input), proseKeyEndCases().flatMap(endCarriers), 'the committed grid holds the generated inputs');
+  const wrong = [];
+  for (const [input, out] of pairs) {
+    const verdicts = shapeEntryPoints(input);
+    if (out.includes(END_TOKEN)) wrong.push(`credential kept: ${out}`);
+    if (out === canonical(input) ? verdicts.some(Boolean) : !verdicts.every(Boolean)) wrong.push(`the two sides disagree on: ${input}`);
+    if (shapeEntryPoints(out).some(Boolean)) wrong.push(`output flagged: ${out}`);
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} wrong of ${pairs.length}`);
+});
+
 test('flags a form secret whose key any reading of invalid percent bytes spells, and accepts it masked', () => {
   for (const key of ['client%FFsecret', 'client%80secret', 'client%C1%9Fsecret', 'client%C0secret', 'client%E2%80secret',
     'pass%FEword', 'api%C1%ADkey']) {
