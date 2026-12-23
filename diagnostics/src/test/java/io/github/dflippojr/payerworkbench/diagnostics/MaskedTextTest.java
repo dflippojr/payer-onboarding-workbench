@@ -17,19 +17,27 @@ import static io.github.dflippojr.payerworkbench.diagnostics.Fixtures.unreachabl
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sun.management.ThreadMXBean;
 import io.github.dflippojr.payerworkbench.core.DiagnosticCheck;
 import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.HookResponse;
 import io.github.dflippojr.payerworkbench.core.HttpExchange;
 import io.github.dflippojr.payerworkbench.core.Redactor;
 import io.github.dflippojr.payerworkbench.core.Severity;
+import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -428,7 +436,8 @@ class MaskedTextTest {
 
         @ParameterizedTest
         @ValueSource(strings = {MASK, "Coverage/" + MASK, "Coverage/a.b." + MASK, "https://h.test/fhir/Coverage/" + MASK,
-                "https://h.test/fhir?x=" + MASK, "https://h.test/api/FHIR/R4/" + MASK, "Patient/1/Coverage/" + MASK,
+                "https://h.test/fhir?x=" + MASK, "https://h.test/api/FHIR/R4/" + MASK, "https://h.test/Payer/x=" + MASK,
+                "https://h.test/Patient/Tenant/" + MASK + "/Coverage/" + MASK, "Patient/1/Coverage/" + MASK,
                 "Coverage/1/_history/" + MASK})
         void aReferenceThatMayNameACoverageIsNotJudged(String reference) {
             assertOnlyNotJudged(evaluate(new CoverageInformationCheck(), call(200, covered(reference))));
@@ -491,6 +500,80 @@ class MaskedTextTest {
             assertEquals(List.of("response.coverage-information"), brokenBy(covered("Patient/1")));
             assertEquals(List.of("response.coverage-location"),
                     brokenBy(covered(COVERAGE).replace("ServiceRequest", "Patient")));
+        }
+
+        /** The rules walk an answer as the payer sent it, so their work must not grow with how it is nested. */
+        @ParameterizedTest
+        @MethodSource("walkingRules")
+        void aDeepAnswerIsJudgedInBoundedMemory(Predicate<JsonNode> rule) {
+            JsonNode healthy = nested(300, "k".repeat(200), "{}");
+            ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+            rule.test(healthy);
+            long before = threads.getCurrentThreadAllocatedBytes();
+            boolean fails = rule.test(healthy);
+            long allocated = threads.getCurrentThreadAllocatedBytes() - before;
+
+            assertFalse(fails);
+            assertTrue(allocated < 1_000_000, "allocated " + allocated + " bytes");
+        }
+
+        @ParameterizedTest
+        @MethodSource("walkingRules")
+        void aDeepAnswerIsJudgedWithoutRecursion(Predicate<JsonNode> rule) {
+            String broken = "{\"url\":\"" + CoverageLocationCheck.COVERAGE_INFORMATION_URL + "\"}";
+            try {
+                assertFalse(rule.test(nested(20_000, "k", "{}")));
+                assertTrue(rule.test(nested(20_000, "k", broken)));
+            } catch (StackOverflowError e) {
+                fail("the rule ran out of stack");
+            }
+        }
+
+        static Stream<Named<Predicate<JsonNode>>> walkingRules() {
+            return Stream.of(Named.of(CoverageLocationCheck.CHECK_ID, CoverageLocationCheck::fails),
+                    Named.of(CoverageInformationCheck.CHECK_ID, CoverageInformationCheck::fails));
+        }
+
+        /** An answer whose one resource holds {@code innermost} under {@code levels} objects. */
+        private static JsonNode nested(int levels, String key, String innermost) {
+            JsonNode node = Support.parseJson(innermost).orElseThrow();
+            for (int i = 0; i < levels; i++) {
+                node = JsonNodeFactory.instance.objectNode().set(key, node);
+            }
+            ObjectNode answer = JsonNodeFactory.instance.objectNode();
+            answer.putArray("systemActions").addObject().set("resource", node);
+            return answer;
+        }
+
+        /** The rules and the checks agree on which answers are a FAIL. */
+        @Test
+        void theRulesFailWhatTheChecksFail() {
+            String info = "{\"url\":\"" + CoverageLocationCheck.COVERAGE_INFORMATION_URL + "\"}";
+            List<String> answers = new ArrayList<>(ConformanceCorpus.items().stream()
+                    .map(item -> item.body().toString()).toList());
+            for (String type : List.of("ServiceRequest", "Patient")) {
+                for (String fields : List.of("\"extension\":[" + info + "]", "\"extension\":" + info,
+                        "\"extension\":[{\"extension\":[" + info + "]}]", "\"item\":[{\"extension\":[" + info + "]}]",
+                        "\"url\":\"" + CoverageLocationCheck.COVERAGE_INFORMATION_URL + "\"")) {
+                    String resource = "{\"resourceType\":\"" + type + "\"," + fields + "}";
+                    answers.add(inAction(resource));
+                    answers.add(inAction("[" + resource + "]"));
+                }
+            }
+            // One allowed extension that holds another.
+            answers.add(covered(COVERAGE).replace("{\"url\":\"covered\"", info + ",{\"url\":\"covered\""));
+            for (String answer : answers) {
+                HookResponse call = call(200, answer);
+                List<String> failing = Stream.of(new ResponseSchemaCheck(), new CoverageLocationCheck(),
+                                new CoverageInformationCheck())
+                        .filter(check -> evaluate(check, call).stream().anyMatch(f -> f.severity() == Severity.FAIL))
+                        .map(DiagnosticCheck::id).toList();
+                assertEquals(failing, brokenBy(answer), answer);
+            }
+        }
+
+        private static String inAction(String resource) {
+            return "{\"cards\":[],\"systemActions\":[{\"type\":\"update\",\"description\":\"d\",\"resource\":" + resource + "}]}";
         }
 
         private static final String CARD = "{\"summary\":\"s\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}";

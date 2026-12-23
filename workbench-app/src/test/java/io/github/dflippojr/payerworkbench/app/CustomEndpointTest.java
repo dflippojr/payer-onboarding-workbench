@@ -346,6 +346,9 @@ class CustomEndpointTest {
             "{\"summary\":\"marker-one\",\"indicator\":\"marker-two\",\"source\":{\"label\":\"x\"}} | '' | response.schema",
             // An entry that is no card, which the client library cannot read either.
             "\"marker-one\" | '' | response.schema",
+            // A profile of another major CRD version than the connection record's.
+            "'{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"},\"detail\":"
+                    + "\"http:\\/\\/hl7.org\\/fhir\\/us\\/davinci-crd\\/StructureDefinition\\/marker-two|99.0.0\"}' | '' | ig.version",
             // Coverage information with nothing in it, where CRD allows it and where it does not.
             "'' | {\"resourceType\":\"ServiceRequest\",\"extension\":[%s]} | response.coverage-information",
             "'' | {\"resourceType\":\"Patient\",\"extension\":[%s]} | response.coverage-location, response.coverage-information"})
