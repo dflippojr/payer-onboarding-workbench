@@ -6,6 +6,7 @@ import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.HookResponse;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -40,35 +41,79 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
         CappedLines inSystemActions = new CappedLines();
         CappedLines inSuggestions = new CappedLines();
         CappedLines misplaced = new CappedLines();
+        CappedLines notJudged = new CappedLines();
         for (HookResponse hook : obs.hookResponses()) {
             if (!Support.isSuccess(hook.exchange().status())) {
+                continue;
+            }
+            if (Masked.whole(hook.exchange().responseBody())) {
+                notJudged.add(hook.serviceId() + ": the whole answer");
                 continue;
             }
             JsonNode json = Support.parseJson(hook.exchange().responseBody()).orElse(null);
             if (json == null) {
                 continue;
             }
-            JsonNode actions = json.path("systemActions");
-            for (int i = 0; actions.isArray() && i < actions.size(); i++) {
-                String path = hook.serviceId() + ": systemActions[" + i + "]";
-                if (classify(actions.get(i).path("resource"), path, misplaced)) {
-                    inSystemActions.add(path);
-                }
+            locate(json, hook.serviceId(), inSystemActions, inSuggestions, misplaced);
+        }
+        List<Finding> findings = new ArrayList<>(located(inSystemActions, inSuggestions, misplaced));
+        if (!notJudged.isEmpty()) {
+            findings.removeIf(f -> f.severity() == Severity.PASS);
+            findings.add(Masked.notJudged(CHECK_ID, "Coverage information location",
+                    "Whether an answer carries coverage information, and where, is not known.", notJudged.join("\n")));
+        }
+        return findings;
+    }
+
+    /** Whether {@code answer} carries coverage information where CRD does not allow it. */
+    static boolean fails(JsonNode answer) {
+        return HookAnswerRules.anyResource(answer, CoverageLocationCheck::isMisplacedIn);
+    }
+
+    /** {@link #classify} without the places, for an answer of any depth. */
+    private static boolean isMisplacedIn(JsonNode resource) {
+        boolean allowed = CONTEXT.contains(resource.path("resourceType").asText());
+        List<JsonNode> others = new ArrayList<>();
+        for (var fields = resource.fields(); fields.hasNext(); ) {
+            var field = fields.next();
+            if (allowed && field.getKey().equals("extension") && field.getValue().isArray()) {
+                field.getValue().forEach(extension -> {
+                    if (!isCoverageInfo(extension)) {
+                        others.add(extension);
+                    }
+                });
+            } else {
+                others.add(field.getValue());
             }
-            JsonNode cards = json.path("cards");
-            for (int c = 0; cards.isArray() && c < cards.size(); c++) {
-                JsonNode suggestions = cards.get(c).path("suggestions");
-                for (int s = 0; suggestions.isArray() && s < suggestions.size(); s++) {
-                    JsonNode suggestionActions = suggestions.get(s).path("actions");
-                    for (int a = 0; suggestionActions.isArray() && a < suggestionActions.size(); a++) {
-                        String path = hook.serviceId() + ": cards[" + c + "].suggestions[" + s + "].actions[" + a + "]";
-                        if (classify(suggestionActions.get(a).path("resource"), path, misplaced)) {
-                            inSuggestions.add(path);
-                        }
+        }
+        return HookAnswerRules.anyNode(others, CoverageLocationCheck::isCoverageInfo);
+    }
+
+    private static void locate(JsonNode json, String serviceId, CappedLines inSystemActions,
+            CappedLines inSuggestions, CappedLines misplaced) {
+        JsonNode actions = json.path("systemActions");
+        for (int i = 0; actions.isArray() && i < actions.size(); i++) {
+            String path = serviceId + ": systemActions[" + i + "]";
+            if (classify(actions.get(i).path("resource"), path, misplaced)) {
+                inSystemActions.add(path);
+            }
+        }
+        JsonNode cards = json.path("cards");
+        for (int c = 0; cards.isArray() && c < cards.size(); c++) {
+            JsonNode suggestions = cards.get(c).path("suggestions");
+            for (int s = 0; suggestions.isArray() && s < suggestions.size(); s++) {
+                JsonNode suggestionActions = suggestions.get(s).path("actions");
+                for (int a = 0; suggestionActions.isArray() && a < suggestionActions.size(); a++) {
+                    String path = serviceId + ": cards[" + c + "].suggestions[" + s + "].actions[" + a + "]";
+                    if (classify(suggestionActions.get(a).path("resource"), path, misplaced)) {
+                        inSuggestions.add(path);
                     }
                 }
             }
         }
+    }
+
+    private static List<Finding> located(CappedLines inSystemActions, CappedLines inSuggestions, CappedLines misplaced) {
         if (!misplaced.isEmpty()) {
             return List.of(new Finding(CHECK_ID, Severity.FAIL, "Coverage information attached where CRD does not allow it",
                     "The payer sends a coverage determination (the CRD coverage-information extension), but not in "
@@ -144,7 +189,7 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
         }
     }
 
-    private static boolean isCoverageInfo(JsonNode node) {
+    static boolean isCoverageInfo(JsonNode node) {
         return node.isObject() && COVERAGE_INFORMATION_URL.equals(node.path("url").asText(null));
     }
 }

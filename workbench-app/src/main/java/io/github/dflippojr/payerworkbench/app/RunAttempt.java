@@ -21,6 +21,7 @@ import io.github.dflippojr.payerworkbench.core.HttpExchange;
 import io.github.dflippojr.payerworkbench.core.JwtClaims;
 import io.github.dflippojr.payerworkbench.core.OnboardingRun;
 import io.github.dflippojr.payerworkbench.core.RedactedConnection;
+import io.github.dflippojr.payerworkbench.core.Redactor;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
 import io.github.dflippojr.payerworkbench.core.StepResult;
@@ -29,6 +30,7 @@ import io.github.dflippojr.payerworkbench.core.TokenResponseMetadata;
 import io.github.dflippojr.payerworkbench.diagnostics.DiagnosticEngine;
 import io.github.dflippojr.payerworkbench.diagnostics.DiagnosticsConfig;
 import io.github.dflippojr.payerworkbench.diagnostics.DiscoveryServicesCheck;
+import io.github.dflippojr.payerworkbench.diagnostics.HookAnswerRules;
 import io.github.dflippojr.payerworkbench.samples.PrefetchVariant;
 import io.github.dflippojr.payerworkbench.samples.Sample;
 import io.github.dflippojr.payerworkbench.samples.SampleCatalog;
@@ -486,6 +488,9 @@ final class RunAttempt {
 
     private Outcome parse(Map<String, Object> details) {
         HttpExchange exchange = hookResponses.getLast().exchange();
+        if (exchange.responseBody() != null && exchange.responseBody().strip().equals(Redactor.MASK)) {
+            return parseMasked(details);
+        }
         JsonNode json = readJson(exchange.responseBody());
         if (json == null || !json.isObject()) {
             return Outcome.fail("The hook response is not a JSON object");
@@ -507,10 +512,7 @@ final class RunAttempt {
         // The SDK's parsed response is the largest thing a run holds, and no later step reads it.
         response = null;
         if (cards.size() > MAX_CARDS) {
-            tooManyCards = cards.size();
-            details.put("cardCount", cards.size());
-            return Outcome.fail("The hook response has " + cards.size() + " cards, more than the "
-                    + MAX_CARDS + " the workbench reads one by one");
+            return tooManyCards(cards.size(), details);
         }
         List<Map<String, Object>> cardViews = new ArrayList<>();
         List<String> problems = new ArrayList<>();
@@ -556,6 +558,58 @@ final class RunAttempt {
         }
         return Outcome.pass("Parsed " + cards.size() + " cards, " + actions.size() + " system actions and "
                 + coverageInformation.size() + " coverage-information entries");
+    }
+
+    private Outcome tooManyCards(int count, Map<String, Object> details) {
+        tooManyCards = count;
+        details.put("cardCount", count);
+        return Outcome.fail("The hook response has " + count + " cards, more than the "
+                + MAX_CARDS + " the workbench reads one by one");
+    }
+
+    /**
+     * Judges a hook answer whose recorded copy was masked whole by the body as the payer sent it. No check can read
+     * the copy, so the rules they would FAIL it for are asked here. Only counts and check ids are shown, no text of the
+     * answer and no message of the client library, which can quote it.
+     */
+    private Outcome parseMasked(Map<String, Object> details) {
+        CdsHookResponse parsed = response;
+        response = null;
+        String body = recorder.events(PayerCallPhase.HOOK).getLast().responseBody();
+        JsonNode json = readJson(body);
+        if (json == null || !json.isObject()) {
+            return Outcome.fail("The hook response is not a JSON object");
+        }
+        int cards = json.path("cards").isArray() ? json.path("cards").size() : 0;
+        if (cards > MAX_CARDS) {
+            return tooManyCards(cards, details);
+        }
+        List<String> broken = brokenRules(json, body, discovery, record.igVersion());
+        if (broken == null) {
+            return Outcome.fail("The rules for the hook response could not be applied; its text was masked, so the "
+                    + "reason is not shown");
+        }
+        if (!broken.isEmpty()) {
+            return Outcome.fail("The hook response breaks the rules of " + String.join(", ", broken)
+                    + "; its text was masked, so the problems are not shown");
+        }
+        if (parsed == null) {
+            return Outcome.fail("The client library could not read the hook response; its text was masked, so the "
+                    + "reason is not shown");
+        }
+        details.put("cardCount", cards);
+        details.put("systemActions", parsed.systemActions().size());
+        return Outcome.pass("Parsed " + cards + " cards and " + parsed.systemActions().size()
+                + " system actions; the text of the response was masked, so it is not shown");
+    }
+
+    /** The checks an original answer breaks, or null when they failed: their exception could quote it. */
+    static List<String> brokenRules(JsonNode answer, String body, HttpExchange discovery, String igVersion) {
+        try {
+            return HookAnswerRules.brokenBy(answer, body, discovery, igVersion);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     private List<Finding> diagnose() {
@@ -651,8 +705,8 @@ final class RunAttempt {
                                 "The payer answered this step, but the run stopped here and no check that reads "
                                         + "payer responses named the cause.",
                                 "step: " + RunVerdict.title(step.stepId()) + "\nsummary: " + step.summary(),
-                                "Fix what the summary names and run again. The step's details show the "
-                                        + "payer's response.")
+                                "Fix what the summary names and run again. The details of the step that made the "
+                                        + "call show the payer's response.")
                         : new Finding(STEP_FAILED_CHECK, Severity.FAIL,
                                 RunVerdict.title(step.stepId()) + " failed with no payer response to diagnose",
                                 "The run stopped at this step before the payer answered, so none of the checks "
@@ -662,8 +716,11 @@ final class RunAttempt {
                                         + "attempted."));
     }
 
-    /** Whether the step recorded an HTTP response from the payer. */
+    /** Whether the payer answered the step's call; Parse response makes none and runs only on a hook answer. */
     private static boolean answered(StepResult step) {
+        if (PARSE_RESPONSE.equals(step.stepId())) {
+            return true;
+        }
         // Step details are plain data (#377): each exchange is the map an ExchangeView converts to.
         return step.details().get("exchanges") instanceof List<?> exchanges && exchanges.stream()
                 .anyMatch(e -> e instanceof Map<?, ?> view && view.get("status") instanceof Number status

@@ -41,13 +41,16 @@ public final class LatencyCheck implements DiagnosticCheck {
     public List<Finding> evaluate(RunObservations obs) {
         List<Finding> findings = new ArrayList<>();
         Duration slowest = Duration.ZERO;
+        CappedLines notJudged = new CappedLines();
         int measured = 0;
         for (HookResponse hook : obs.hookResponses()) {
             HttpExchange exchange = hook.exchange();
             Duration latency = exchange.latency();
-            boolean timedOut = !exchange.responded() && exchange.transportError() != null
-                    && TIMEOUT.matcher(exchange.transportError()).find();
+            boolean timedOut = !exchange.responded() && namesTimeout(exchange.transportError());
             if (!exchange.responded() && !timedOut) {
+                if (TlsHandshakeCheck.causeMasked(exchange.transportError())) {
+                    notJudged.add(Support.describe(exchange));
+                }
                 continue;
             }
             measured++;
@@ -81,12 +84,21 @@ public final class LatencyCheck implements DiagnosticCheck {
                                 + "and raise the latency with the payer if it persists."));
             }
         }
+        if (!notJudged.isEmpty()) {
+            findings.add(Masked.notJudged(CHECK_ID, "Hook latency",
+                    "A hook call got no answer, and whether it timed out is not known.", notJudged.join("\n")));
+        }
         if (findings.isEmpty() && measured > 0) {
             findings.add(new Finding(CHECK_ID, Severity.PASS, "Hook latency within budget",
                     "Every hook call completed within " + seconds(warn) + ".",
                     measured + " call(s); slowest " + slowest.toMillis() + " ms", null));
         }
         return findings;
+    }
+
+    /** Whether a transport error says that the call timed out. */
+    static boolean namesTimeout(String error) {
+        return error != null && TIMEOUT.matcher(error).find();
     }
 
     private static String seconds(Duration d) {

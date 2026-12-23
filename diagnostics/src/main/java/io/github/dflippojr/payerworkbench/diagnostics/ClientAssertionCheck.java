@@ -65,6 +65,12 @@ public final class ClientAssertionCheck implements DiagnosticCheck {
                             + "exp at most five minutes after iat, and use a fresh jti for each request. "
                             + "For signature or kid errors, register the matching public JWKS with the payer."));
         }
+        if (!issued && token != null && outsidePayerClock(obs, claims)
+                && (Masked.mayHideWords(token.error()) || Masked.mayHideWords(token.errorDescription()))) {
+            return List.of(Masked.notJudged(CHECK_ID, "Client assertion times",
+                    "The assertion's times do not fit the payer's clock, and the payer's reason for refusing the token "
+                            + "request may name them where it was masked.", evidence));
+        }
         if (issued) {
             return List.of(new Finding(CHECK_ID, Severity.PASS, "Client assertion accepted",
                     "The token endpoint issued an access token for this signed client assertion.", evidence, null));
@@ -91,15 +97,20 @@ public final class ClientAssertionCheck implements DiagnosticCheck {
                 || Duration.between(claims.iat(), claims.exp()).compareTo(Duration.ofMinutes(5)) > 0) {
             return "exp/iat lifetime must be positive and at most 5 minutes";
         }
-        Optional<Instant> payerTime = Support.tokenExchange(obs).flatMap(Support::serverDate);
-        if (pointsAtAssertion(rejection) && payerTime.isPresent()
-                && Support.iatOffsetOverTolerance(claims.iat(), payerTime.get(), clockSkewTolerance)
-                && (!claims.exp().isAfter(payerTime.get())
-                        || claims.exp().isAfter(payerTime.get().plus(Duration.ofMinutes(5))))) {
+        if (pointsAtAssertion(rejection) && outsidePayerClock(obs, claims)) {
             return "exp must be in the future and at most 5 minutes ahead of the payer clock";
         }
         if (claims.jti() == null || claims.jti().isBlank()) { return "jti is required for replay protection"; }
         return null;
+    }
+
+    /** Whether {@code iat} is over the tolerance and {@code exp} outside the five minutes after the payer's Date. */
+    private boolean outsidePayerClock(RunObservations obs, JwtClaims claims) {
+        Optional<Instant> payerTime = Support.tokenExchange(obs).flatMap(Support::serverDate);
+        return payerTime.isPresent()
+                && Support.iatOffsetOverTolerance(claims.iat(), payerTime.get(), clockSkewTolerance)
+                && (!claims.exp().isAfter(payerTime.get())
+                        || claims.exp().isAfter(payerTime.get().plus(Duration.ofMinutes(5))));
     }
 
     /** True when the payer's error is {@code invalid_client} or its text names an assertion time claim. */
