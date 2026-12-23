@@ -493,6 +493,82 @@ class RedactorCredentialShapeTest {
         RedactorTest.assertScannerGrid("prose-key-line-end-grid", pairs);
     }
 
+    /**
+     * JSON in which a credential stands outside the string its key ends: the key at the end of a string or of a member
+     * name, blank or nothing behind it, and beside that string a number, a member's value, {@code true} and then a string,
+     * or text behind the JSON value.
+     */
+    private static List<String> besideAStringCases() {
+        List<String> cases = new ArrayList<>();
+        for (String key : List.of("id_token:", "Refresh_Token: ", "row 7 client_assertion:", "'private_key':", "a,secret:\u00A0")) {
+            String quoted = JSON.writeValueAsString(key);
+            for (String escape : List.of("one\\ntwo", "one\\ttwo", "one\\\\two")) {
+                String other = "\"" + escape + "\"";
+                cases.add("[" + quoted + "," + BESIDE + "," + other + "]");
+                cases.add("{\"t\":[[" + other + "],[" + quoted + ", " + BESIDE + "]]}");
+                cases.add("{" + quoted + ":" + BESIDE + ",\"t\":" + other + "}");
+                cases.add("{\"t\":" + other + "," + quoted + ": [" + BESIDE + "]}");
+                cases.add("{\"t\":" + quoted + ",\"" + escape + "\":{\"u\":" + quoted + "},\"v\":[" + quoted + "," + BESIDE + "]}");
+                cases.add("[" + quoted + ",true,\"" + escape + BESIDE + "\"]");
+                cases.add("{\"o\":" + other + ",\"t\":" + quoted + "} " + BESIDE);
+                cases.add("log [" + other + "," + quoted + "] " + BESIDE + " end");
+            }
+        }
+        return cases;
+    }
+
+    /** The credential of {@link #besideAStringCases}: a number, so that it can stand outside a string. */
+    private static final String BESIDE = "4410273866";
+
+    @Test
+    void aKeyWithNoValueInItsOwnStringIsJudgedByWhatStandsBesideThatString() {
+        List<String> texts = new ArrayList<>();
+        for (String text : besideAStringCases()) {
+            String held = JSON.writeValueAsString(Map.of("body", text));
+            texts.addAll(List.of(text, held, JSON.writeValueAsString(Map.of("note", held)), "got " + held + " end"));
+        }
+        List<String> wrong = new ArrayList<>();
+        for (String text : texts) {
+            String out = Redactor.redact(text);
+            if (!Redactor.MASK.equals(out)) {
+                wrong.add(JSON.writeValueAsString(List.of(text, out)));
+            }
+        }
+        assertEquals(5 * 3 * 8 * 4, texts.size());
+        assertNoneWrong(wrong, texts.size());
+    }
+
+    @Test
+    void aTreesKeyWithNoValueInItsOwnStringIsJudgedByWhatStandsBesideThatString() {
+        List<String> wrong = new ArrayList<>();
+        int trees = 0;
+        for (String text : besideAStringCases()) {
+            Object tree;
+            try {
+                tree = JSON.readValue(text, Object.class);
+            } catch (tools.jackson.core.JacksonException textBehindTheValue) {
+                tree = Map.of("body", text);
+            }
+            trees++;
+            for (Object value : List.of(tree, Map.of("body", JSON.writeValueAsString(tree)))) {
+                String out = String.valueOf(Redactor.redactTree(value));
+                if (out.contains(BESIDE)) {
+                    wrong.add(out);
+                }
+            }
+        }
+        assertNoneWrong(wrong, trees * 2);
+    }
+
+    @Test
+    void aKeyWithAValueInItsOwnStringIsNotJudgedByWhatStandsBesideThatString() {
+        for (String text : List.of("[\"id_token: " + Redactor.MASK + "\"," + BESIDE + ",\"one\\ntwo\"]",
+                "[\"id_token: \\\"" + Redactor.MASK + "\\\"\"," + BESIDE + ",\"one\\ntwo\"]",
+                "[\"id_token: read on\"," + BESIDE + ",\"one\\ntwo\"]")) {
+            Canonical.assertKept(text);
+        }
+    }
+
     @Test
     void masksAFormSecretWhoseKeyIsAnyReadingOfInvalidPercentBytesAndWritesTheGrid() throws Exception {
         // Percent escapes that are no UTF-8 are read every way a decoder may: as the characters of their bytes, as
