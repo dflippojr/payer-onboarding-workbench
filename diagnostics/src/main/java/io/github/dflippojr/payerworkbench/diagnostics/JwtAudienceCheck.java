@@ -46,6 +46,7 @@ public final class JwtAudienceCheck implements DiagnosticCheck {
     public List<Finding> evaluate(RunObservations obs) {
         List<Finding> findings = new ArrayList<>();
         List<String> verified = new ArrayList<>();
+        CappedLines notJudged = new CappedLines();
         for (HookResponse hook : obs.hookResponses()) {
             JwtClaims jwt = hook.clientJwt();
             if (jwt == null || jwt.aud().isEmpty()) {
@@ -58,9 +59,18 @@ public final class JwtAudienceCheck implements DiagnosticCheck {
                         exchange.status() == 401).ifPresent(findings::add);
             } else if (exchange.status() == 401 && citesAudience(exchange)) {
                 findings.add(otherAudienceExpected(exchange, jwt, target));
+            } else if (exchange.status() == 401 && (Masked.mayHideWords(errorText(exchange))
+                    || Masked.toTheEnd(challenge(exchange)))) {
+                notJudged.add(Support.describe(exchange));
             } else if (Support.isSuccess(exchange.status())) {
                 verified.add(target);
             }
+        }
+        if (!notJudged.isEmpty()) {
+            findings.add(Masked.notJudged(CHECK_ID, "JWT audience",
+                    "The payer rejected a hook call whose JWT names the URL it was sent to, and its reason may name "
+                            + "the audience where it was masked.",
+                    notJudged.join("\n")));
         }
         if (findings.isEmpty() && !verified.isEmpty()) {
             findings.add(new Finding(CHECK_ID, Severity.PASS, "JWT audience matches the target URL",
@@ -161,12 +171,15 @@ public final class JwtAudienceCheck implements DiagnosticCheck {
         } else {
             said.add(body);
         }
-        List<AuthChallenge> challenges = AuthChallenge.parse(
-                Support.header(exchange.responseHeaders(), "WWW-Authenticate").orElse(""));
+        List<AuthChallenge> challenges = AuthChallenge.parse(challenge(exchange));
         for (String name : ERROR_FIELDS) {
             AuthChallenge.param(challenges, name).ifPresent(said::add);
         }
         return String.join("\n", said);
+    }
+
+    private static String challenge(HttpExchange exchange) {
+        return Support.header(exchange.responseHeaders(), "WWW-Authenticate").orElse("");
     }
 
     /** Plain-language description of how {@code aud} differs from {@code target}. */

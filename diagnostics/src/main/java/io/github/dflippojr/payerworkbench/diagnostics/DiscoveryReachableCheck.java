@@ -45,6 +45,11 @@ public final class DiscoveryReachableCheck implements DiagnosticCheck {
                             + "services to read. CDS Hooks requires discovery to return 200 with a JSON body.",
                     evidence, fixForStatus(discovery.status())));
         }
+        if (Masked.whole(discovery.responseBody())) {
+            return List.of(Masked.notJudged(CHECK_ID, "Discovery response",
+                    "The discovery endpoint returned HTTP 200, but whether its body is a JSON list of services is not known.",
+                    Support.describe(discovery)));
+        }
         Optional<JsonNode> json = Support.parseJson(discovery.responseBody());
         if (json.isEmpty()) {
             return List.of(fail("Discovery response is not JSON",

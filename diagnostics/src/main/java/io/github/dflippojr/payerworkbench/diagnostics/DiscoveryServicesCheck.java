@@ -85,6 +85,11 @@ public final class DiscoveryServicesCheck implements DiagnosticCheck {
         if (discovery == null || discovery.status() != 200) {
             return List.of();
         }
+        if (Masked.whole(discovery.responseBody())) {
+            return List.of(Masked.notJudged(CHECK_ID, "Advertised hooks",
+                    "Which hooks and services the payer's discovery document lists is not known.",
+                    Support.describe(discovery)));
+        }
         JsonNode services = Support.parseJson(discovery.responseBody())
                 .map(json -> json.path("services"))
                 .filter(JsonNode::isArray)

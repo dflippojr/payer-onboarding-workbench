@@ -6,6 +6,7 @@ import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.HookResponse;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -40,8 +41,13 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
         CappedLines inSystemActions = new CappedLines();
         CappedLines inSuggestions = new CappedLines();
         CappedLines misplaced = new CappedLines();
+        CappedLines notJudged = new CappedLines();
         for (HookResponse hook : obs.hookResponses()) {
             if (!Support.isSuccess(hook.exchange().status())) {
+                continue;
+            }
+            if (Masked.whole(hook.exchange().responseBody())) {
+                notJudged.add(hook.serviceId() + ": the whole answer");
                 continue;
             }
             JsonNode json = Support.parseJson(hook.exchange().responseBody()).orElse(null);
@@ -69,6 +75,16 @@ public final class CoverageLocationCheck implements DiagnosticCheck {
                 }
             }
         }
+        List<Finding> findings = new ArrayList<>(located(inSystemActions, inSuggestions, misplaced));
+        if (!notJudged.isEmpty()) {
+            findings.removeIf(f -> f.severity() == Severity.PASS);
+            findings.add(Masked.notJudged(CHECK_ID, "Coverage information location",
+                    "Whether an answer carries coverage information, and where, is not known.", notJudged.join("\n")));
+        }
+        return findings;
+    }
+
+    private static List<Finding> located(CappedLines inSystemActions, CappedLines inSuggestions, CappedLines misplaced) {
         if (!misplaced.isEmpty()) {
             return List.of(new Finding(CHECK_ID, Severity.FAIL, "Coverage information attached where CRD does not allow it",
                     "The payer sends a coverage determination (the CRD coverage-information extension), but not in "

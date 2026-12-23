@@ -22,6 +22,8 @@ A run records these steps, each with its status, latency and redacted HTTP excha
 5. **Parse the response** with the fhir-crd-router client types (cards, system actions, coverage information).
 6. **Run diagnostics** (`DiagnosticEngine`, with the sample's hook as the required hook).
 
+Diagnostics read the redacted exchanges. A check whose result depends on a text that was masked reports an `INFO` finding that it "could not be judged, the text was masked", instead of a pass or a failure.
+
 Discovery and hook calls go through the router's `CdsHooksClient`, which owns authentication, token caching, retries, timeouts and response parsing. Discovery uses an unauthenticated copy of the connection because all three synthetic payers advertise public discovery. The SDK's TOKEN and HOOK exchange events populate the separate Authenticate and Hook request steps; an OAuth2 401 shows both hook attempts and the token refresh. Diagnostics evaluate the final hook outcome once. For the JWT payer, a transport observer retains only the claims of the JWT the SDK actually sends. Token event bodies contain only `token_type`, `expires_in` and `scope`; token failures use the SDK's sanitized typed error metadata.
 
 The UI is one page. On desktop the setup sits in a 380 px column beside the results, so **Run onboarding** and the answer share the first screen; below 960 px the two stack. The setup column has the payer picker, the environment and sample request, and two drawers for one run: **Payer faults** and **Connection overrides** (base URL suffix, `igVersion`, client id; never a secret). While closed, each drawer's summary says what is on ("1 on: Discovery is down", "Stored settings").

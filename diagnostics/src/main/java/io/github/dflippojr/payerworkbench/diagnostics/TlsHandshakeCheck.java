@@ -34,6 +34,7 @@ public final class TlsHandshakeCheck implements DiagnosticCheck {
         boolean mtls = obs.connection().mtlsConfigured();
         Map<String, Finding> failures = new LinkedHashMap<>();
         Set<String> okHosts = new LinkedHashSet<>();
+        CappedLines notJudged = new CappedLines();
         for (HttpExchange exchange : allExchanges(obs)) {
             String host = host(exchange.url());
             if (exchange.responded()) {
@@ -45,10 +46,18 @@ public final class TlsHandshakeCheck implements DiagnosticCheck {
             Cause cause = classify(exchange.transportError(), mtls);
             if (cause != null) {
                 failures.putIfAbsent(host + "|" + cause.name(), finding(cause, host, exchange, mtls));
+            } else if (Masked.mayHideWords(exchange.transportError())
+                    && !LatencyCheck.namesTimeout(exchange.transportError())) {
+                notJudged.add(Support.describe(exchange));
             }
         }
-        if (!failures.isEmpty()) {
-            return List.copyOf(failures.values());
+        List<Finding> findings = new ArrayList<>(failures.values());
+        if (!notJudged.isEmpty()) {
+            findings.add(Masked.notJudged(CHECK_ID, "TLS handshake",
+                    "A request got no answer, and whether TLS was the cause is not known.", notJudged.join("\n")));
+        }
+        if (!findings.isEmpty()) {
+            return findings;
         }
         if (okHosts.isEmpty()) {
             return List.of();

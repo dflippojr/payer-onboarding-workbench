@@ -25,8 +25,13 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
     @Override
     public List<Finding> evaluate(RunObservations obs) {
         List<Result> results = new ArrayList<>();
+        CappedLines notJudged = new CappedLines();
         for (HookResponse hook : obs.hookResponses()) {
             if (!Support.isSuccess(hook.exchange().status())) {
+                continue;
+            }
+            if (Masked.whole(hook.exchange().responseBody())) {
+                notJudged.add(hook.serviceId() + ": the whole answer");
                 continue;
             }
             JsonNode json = Support.parseJson(hook.exchange().responseBody()).orElse(null);
@@ -35,10 +40,33 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
             }
             collectResponse(json, hook.serviceId(), results);
         }
-        if (results.isEmpty()) {
-            return List.of();
+        List<Result> judged = new ArrayList<>();
+        for (Result result : results) {
+            List<CoverageInformationValidator.Violation> violations = new ArrayList<>(result.violations());
+            if (violations.removeIf(CoverageInformationCheck::judgesAMaskedReference)) {
+                notJudged.add(result.location() + ": the coverage reference");
+            }
+            judged.add(new Result(result.location(), violations));
         }
-        return List.of(finding(results));
+        List<Finding> findings = new ArrayList<>();
+        if (!judged.isEmpty()) {
+            findings.add(finding(judged));
+        }
+        if (!notJudged.isEmpty()) {
+            findings.removeIf(f -> f.severity() == Severity.PASS);
+            findings.add(Masked.notJudged(CHECK_ID, "Part of the coverage information",
+                    "Whether the texts listed in the evidence follow the CRD 2.2.1 profile is not known.",
+                    notJudged.join("\n")));
+        }
+        return findings;
+    }
+
+    /**
+     * Whether the validator refused a coverage reference, which its message quotes, that was masked. Every other value
+     * it judges must be a fixed code or a date, which a masked value could not have been.
+     */
+    private static boolean judgesAMaskedReference(CoverageInformationValidator.Violation violation) {
+        return violation.path().equals("extension[coverage]") && Masked.in(violation.message());
     }
 
     private static void collectResponse(JsonNode json, String serviceId, List<Result> results) {

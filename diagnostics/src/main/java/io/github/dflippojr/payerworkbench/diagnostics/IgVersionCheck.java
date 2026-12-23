@@ -45,6 +45,13 @@ public final class IgVersionCheck implements DiagnosticCheck {
             if (obs.discovery() == null || !Support.isSuccess(obs.discovery().status())) {
                 return List.of();
             }
+            if (Masked.whole(obs.discovery().responseBody()) || obs.hookResponses().stream()
+                    .anyMatch(hook -> Masked.whole(hook.exchange().responseBody()))) {
+                return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
+                        "No answer that could be read says which version of the CRD implementation guide the payer "
+                                + "follows, and another answer may say it.",
+                        null));
+            }
             return List.of(new Finding(CHECK_ID, Severity.INFO, "Payer does not report its CRD IG version",
                     "Neither discovery nor the hook responses say which version of the CRD implementation guide "
                             + "(the Da Vinci spec that defines request and response shapes) the payer follows, so "

@@ -164,3 +164,11 @@ Keep the app's JWKS endpoint on loopback HTTP: it serves only the public JWT ver
 - **Two fixed texts, chosen by payer id.** `RunReport.DISCLAIMER_TEXT` stays for synthetic runs, byte for byte. A run whose payer id is `custom-endpoint` gets `CUSTOM_DISCLAIMER_TEXT`, the issue's recommended wording. The replay bundle only records synthetic runs, so it does not change.
 - **The UI claims "no real payer" only after the server confirms it.** `index.html` holds neutral text that is true in every mode, which stays up while the page loads and if `/api/features` fails. `app.js` then shows the synthetic text, kept in an inert `<template>`, when custom endpoints are off, or the custom text when they are on.
 - **The tests scan for the claim, not only the disclaimer.** `CustomEndpointTest` and `reference-runs.mjs` search each whole rendered report, and `custom-endpoint-form.ts` the whole page, so text added elsewhere that is only true of a synthetic payer fails too. The JS and Java patterns are separate copies, like the redaction rules, but have no shared corpus.
+
+## A check that cannot judge a masked text says so
+
+- **INFO, "... could not be judged, the text was masked", in place of the PASS.** Checks read redacted exchanges, so a mask can stand where a check looks. A PASS or a FAIL would then claim something nobody saw, and silence would hide the gap. `Severity` keeps its four values.
+- **One shared question, asked last.** `Masked` answers whether a text was masked. A check asks it only about the text it reads and only after it found nothing decisive there, so a mask elsewhere in a healthy answer changes nothing, and evidence beside a mask is still reported.
+- **A failure stays a failure.** A finding from another exchange is reported beside the INFO. A 401 or 403 is still an `auth.hook-rejected` FAIL, because its status decides that; only the reason is unknown.
+- **A masked summary is measured by what is left of it.** Over the limit without the mask is a WARN that says "at least"; within it, the length is not judged.
+- **INFO does not change the run's verdict.** Its headline says that no check failed, not that every check could judge.
