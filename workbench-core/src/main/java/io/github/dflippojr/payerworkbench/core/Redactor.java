@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -16,6 +17,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -28,7 +31,8 @@ import java.util.stream.Collectors;
  * <p>Covers {@code Bearer}, {@code Basic}, {@code Token} and {@code DPoP} credentials (a
  * {@code Bearer} one also URL-encoded, {@code Bearer%20} or {@code Bearer+}; the scheme's separator may be any
  * separator class character, such as a no-break space, read as a space, and after {@code Token} or {@code DPoP} any but
- * a line break), JWT signatures
+ * a line break), JWT signatures, over the whole base64 and base64url alphabet (the end of one may stay where the text
+ * spells part of the token in escapes)
  * (the header and payload stay readable because their claims are useful for diagnosis, unless the rules meet a
  * sensitive value in a decoded claim ({@link #secretBearing}), when the token is masked whole), PEM
  * blocks and PGP private key blocks (whole, their armor header and footer too, in any letter case), the private members of a JWK ({@link #JWK_PRIVATE_MEMBERS}
@@ -41,7 +45,8 @@ import java.util.stream.Collectors;
  * YAML-style or between single quotes ({@code client_secret: value}, {@link #PROSE_KEY}). The value of a
  * credential header ({@link #isSensitiveHeader(String)}, such as {@code Cookie}) is
  * masked in a header map, in a {@code Name: value} line of free text and in a JSON field
- * of that name. A JSON member name is read as JSON reads it, a {@code \\u} escape as the
+ * of that name; in all three an {@code Authorization}-style value keeps its first word only if it is one of
+ * {@link #AUTH_SCHEMES}. A JSON member name is read as JSON reads it, a {@code \\u} escape as the
  * character it spells ({@code "kt\\u0079"} is {@code kty}). It is a safety net, not a
  * guarantee: callers should still avoid passing secrets around in the first place.
  *
@@ -190,7 +195,9 @@ public final class Redactor {
     /**
      * A run of token characters and dots, the unit a JWT is read from (#406 owner card after automated review r4):
      * possessive, so each character is read once, and maximal, so the punctuation that ends it never decides whether
-     * it is read. Only a run with an {@code eyJ} at a word start ({@link #JWT_HEADER}) is a token.
+     * it is read. Only a run with an {@code eyJ} at a word start ({@link #JWT_HEADER}) is a token. The run holds no
+     * {@code +}, {@code /} or {@code =}, or a URL's path and query would read as a token's header and payload; a
+     * signature, which may hold them, is read on past the run's end ({@link #endOfSignature}).
      */
     private static final Pattern TOKEN_RUN = Pattern.compile("(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]++");
 
@@ -200,8 +207,26 @@ public final class Redactor {
      */
     private static final Pattern JWT_HEADER = Pattern.compile(WORD_START + "eyJ");
 
+    /**
+     * The rest of a signature behind its {@link #TOKEN_RUN}: base64url characters and {@code +}, {@code /} and
+     * {@code =}, the last three also as a JSON escape at any depth of backslashes ({@code \\/}, or a {@code \}{@code uXXXX}
+     * escape in either hex case). No other escape is read, and a dot ends the signature. Possessive, so each character
+     * is read once.
+     */
+    private static final Pattern SIGNATURE_TAIL = Pattern.compile(
+            "(?:[A-Za-z0-9_+/=-]++|\\\\++(?:/|u00(?:2[BbFf]|3[Dd])))*+");
+
+    /**
+     * An {@code eyJ} right behind a signature symbol spelled as a {@code \}{@code uXXXX} escape: a word start once the escape
+     * is decoded, but not in the text as written, where the escape's last hex digit stands before it.
+     */
+    private static final Pattern ESCAPED_TOKEN_START = Pattern.compile("\\\\u00(?:2[BbFf]|3[Dd])eyJ");
+
     /** The claim checks of the outermost call on this thread ({@link TokenChecks}), or null outside one. */
     private static final ThreadLocal<TokenChecks> TOKEN_CHECKS = new ThreadLocal<>();
+
+    /** The pass this thread is in ({@link #inPasses}), or null outside one. */
+    private static final ThreadLocal<Pass> PASS = new ThreadLocal<>();
 
     /**
      * JSON field names whose values are always masked, lower case without {@code _} and {@code -}
@@ -621,10 +646,64 @@ public final class Redactor {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        return withTokenChecks(text.length(), () -> redactWhole(text));
+        return inPasses(() -> withTokenChecks(text.length(), () -> redactWhole(text)),
+                out -> withTokenChecks(out.length(), () -> redactWhole(out)), () -> maskedWhole(text));
     }
 
-    /** {@link #redact(String)} of a non-empty text, inside the claim checks of the outermost call. */
+    /**
+     * One reading of a whole text or tree ({@link #inPasses}). It is apart from {@link TokenChecks}, whose budget and memo
+     * each pass, and each string of a tree, has its own of.
+     */
+    private static final class Pass {
+        /** Whether each signature is masked to its end, past its {@link #TOKEN_RUN}: the second pass. */
+        private final boolean toTheEnd;
+        /** Whether a signature runs on past its run, in any string, decoding or claim this pass read. */
+        private boolean runsOn;
+        /**
+         * Whether, in a text with such a signature, a token's mask covers a secret key in its run: the second pass could
+         * mask that key's separator.
+         */
+        private boolean coversAKey;
+
+        private Pass(boolean toTheEnd) {
+            this.toTheEnd = toTheEnd;
+        }
+    }
+
+    /**
+     * Redacts a whole text or tree, and masks each JWT signature past its run, as far as {@link #SIGNATURE_TAIL} reads
+     * it. {@code first} runs every rule and every
+     * check over the whole of it with each signature read only to the end of its {@link #TOKEN_RUN}. Only if a signature
+     * runs on past that does {@code second} then read what {@code first} left, never the text as it came, and mask the
+     * rest. What a signature runs over may be what shows that a value elsewhere is secret: a name that ends one string
+     * and whose value is the next, or a name that repeats. By then every such value is masked, so the wider mask keeps
+     * nothing that the narrower one does not. The result is {@code mask} if a text with such a signature has a
+     * secret key covered by a token's mask: the first pass left only the key's separator, and the second could take that.
+     *
+     * <p>A call from inside a pass, such as a token's claims read as a text, is one reading in that pass.
+     */
+    static <T> T inPasses(Supplier<T> first, UnaryOperator<T> second, Supplier<T> mask) {
+        if (PASS.get() != null) {
+            return first.get();
+        }
+        try {
+            Pass inRuns = new Pass(false);
+            PASS.set(inRuns);
+            T out = first.get();
+            if (!inRuns.runsOn) {
+                return out;
+            }
+            if (inRuns.coversAKey) {
+                return mask.get();
+            }
+            PASS.set(new Pass(true));
+            return second.apply(out);
+        } finally {
+            PASS.remove();
+        }
+    }
+
+    /** {@link #redact(String)} of a non-empty text in one pass, inside the claim checks of the outermost call. */
     private static String redactWhole(String text) {
         try {
             if (JsonRedaction.hidesAKey(text, 0)) {
@@ -771,7 +850,32 @@ public final class Redactor {
         return withTokenChecks(given.length(), () -> textRulesIn(given, reads, jwkContext, above));
     }
 
+    /**
+     * The text rules, in the pass this call is part of ({@link #inPasses}). In the first, or outside one, each signature
+     * is masked to the end of its {@link #TOKEN_RUN} ({@link #rulesInRuns}). In the second, {@code given} is what the
+     * first left, or a decoding of it: the rest of each signature is masked first ({@link #signaturesThatRunOn}), and the
+     * rules read what that leaves, as a key may start right behind the wider mask. If that mask would cover a secret key,
+     * or the start of a token that only a decoding shows, the text is the mask (fail closed): the replay check tells by
+     * the key what stands behind its value, and only a token's header tells that a signature stands behind its last dot.
+     */
     private static String textRulesIn(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
+        Pass pass = PASS.get();
+        if (pass == null || !pass.toTheEnd) {
+            return rulesInRuns(given, reads, jwkContext, above);
+        }
+        List<Mask> signatures = signaturesThatRunOn(given);
+        if (signatures.isEmpty()) {
+            return rulesInRuns(given, reads, jwkContext, above);
+        }
+        return holdsAKey(given, signatures) || holdsAnEscapedTokenStart(given, signatures) ? maskedWhole(given)
+                : rulesInRuns(applyMasks(given, signatures), reads, jwkContext, above);
+    }
+
+    /**
+     * Every text rule in order, each signature read only to the end of its {@link #TOKEN_RUN}. Notes in the pass, if there
+     * is one, whether a signature runs on past it, and if one does, whether a token's mask covers a secret key.
+     */
+    private static String rulesInRuns(String given, List<DiscoveryRead> reads, boolean jwkContext, Above above) {
         // Fail closed on the text as it came (#406 decisions, stage 2): a secret name whose value is not already a form
         // the rules write, at a strict value end, masks from its colon to the end before any rule rewrites that value.
         // Judged after a rewrite, an early-closing value the field rules had just masked would pass, and the bytes after
@@ -794,7 +898,13 @@ public final class Redactor {
             out = applyMasks(out, jwkMasks(out, discovery));
         }
         out = maskSchemeCredentials(out);
-        out = maskTokens(out);
+        Tokens tokens = readTokens(out);
+        Pass pass = PASS.get();
+        if (pass != null && !tokens.masks().equals(tokens.inRuns())) {
+            pass.runsOn = true;
+            pass.coversAKey |= holdsAKey(out, tokens.inRuns());
+        }
+        out = applyMasks(out, tokens.inRuns());
         // A JWK's private members in a fragment no object bounds (#377 stage 2): the text rules see no JSON value, so
         // any kty name in the text makes every private member name a secret one.
         boolean jwk = jwkContext && (KTY_NAME.matcher(out).find() || EMBEDDED_KTY_NAME.matcher(out).find());
@@ -1073,18 +1183,26 @@ public final class Redactor {
     }
 
     /**
-     * Every token in {@code text} redacted: each {@link #TOKEN_RUN} is read from its first {@code eyJ} at a word start,
-     * token by token ({@link #maskToken}), whatever follows the run.
+     * The masks of a text's tokens ({@link #readTokens}), and the same masks with each signature read only to the end of
+     * its {@link #TOKEN_RUN}.
      */
-    private static String maskTokens(String text) {
+    private record Tokens(List<Mask> masks, List<Mask> inRuns) {
+    }
+
+    /**
+     * The masks of every token in {@code text}: each {@link #TOKEN_RUN} is read from its first {@code eyJ} at a word
+     * start, token by token ({@link #readToken}), whatever follows the run. The runs are read one after another whatever
+     * the signatures in them run over, so a token that starts behind or inside what a signature runs over is still found,
+     * and the masks that overlap become one ({@link #applyMasks}).
+     */
+    private static Tokens readTokens(String text) {
+        Tokens tokens = new Tokens(new ArrayList<>(), new ArrayList<>());
         int eyj = text.indexOf("eyJ");
         if (eyj < 0) {
-            return text;
+            return tokens;
         }
         Matcher run = TOKEN_RUN.matcher(text);
         Matcher header = JWT_HEADER.matcher(text).useTransparentBounds(true);
-        StringBuilder out = new StringBuilder(text.length());
-        int copied = 0;
         while (eyj >= 0 && run.find()) {
             int at = run.start();
             int end = run.end();
@@ -1092,45 +1210,115 @@ public final class Redactor {
                 eyj = text.indexOf("eyJ", at);
             }
             while (eyj >= 0 && eyj < end && at < end && header.region(at, end).find()) {
-                out.append(text, copied, header.start());
-                at = maskToken(text, header.start(), end, out);
-                copied = at;
+                at = readToken(text, header.start(), end, tokens);
                 eyj = text.indexOf("eyJ", at);
             }
         }
-        return copied == 0 ? text : out.append(text, copied, text.length()).toString();
+        return tokens;
     }
 
     /**
-     * Appends to {@code out} the token at {@code from}, an {@code eyJ} in a run that ends at {@code end}, redacted, and
-     * returns where it stops (#406 option A and owner cards). The header runs to the first dot and the payload to the
-     * second dot or the end of the run. If either is secret-bearing ({@link #secretBearing}) the rest of the run is the
-     * mask. Otherwise both are kept and a signature right after the second dot is the mask, and the run is read on after
-     * it for another token; with no signature the run is read on from the payload, as the JWT rule did before #310.
+     * The masks of what a signature runs over past its run ({@link #SIGNATURE_TAIL}) in {@code text}, what the first pass
+     * left. Where a token was masked whole nothing tells its mask from another, so what reads as the rest of a signature
+     * right behind any mask is masked with it (fail closed).
      */
-    private static int maskToken(String text, int from, int end, StringBuilder out) {
-        int first = text.indexOf('.', from);
-        first = first < 0 || first >= end ? end : first;
-        int second = first == end ? end : text.indexOf('.', first + 1);
-        second = second < 0 || second >= end ? end : second;
+    private static List<Mask> signaturesThatRunOn(String text) {
+        List<Mask> masks = readTokens(text).masks();
+        for (int at = text.indexOf(MASK); at >= 0; at = text.indexOf(MASK, at + MASK.length())) {
+            int end = endOfSignature(text, at + MASK.length());
+            if (end > at + MASK.length()) {
+                masks.add(new Mask(at, end, MASK));
+            }
+        }
+        return masks;
+    }
+
+    /**
+     * Whether any of {@code masks} covers a token start right behind an escaped signature symbol in {@code text}
+     * ({@link #ESCAPED_TOKEN_START}). {@link #readTokens} finds no token there, so its signature has no mask of its own.
+     */
+    private static boolean holdsAnEscapedTokenStart(String text, List<Mask> masks) {
+        BitSet covered = new BitSet(text.length());
+        masks.forEach(mask -> covered.set(mask.start(), mask.end()));
+        Matcher token = ESCAPED_TOKEN_START.matcher(text);
+        while (token.find()) {
+            if (covered.get(token.end() - 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether any of {@code masks} covers a character of a secret form or prose key in {@code text}, its separator included. */
+    private static boolean holdsAKey(String text, List<Mask> masks) {
+        BitSet covered = new BitSet(text.length());
+        masks.forEach(mask -> covered.set(mask.start(), mask.end()));
+        for (Pattern keys : List.of(FORM_SECRET, PROSE_KEY, ENCODED_FORM_KEY)) {
+            Matcher key = keys.matcher(text);
+            int name = keys == PROSE_KEY ? 2 : 1;
+            int from = 0;
+            while (from < text.length() && key.find(from)) {
+                if (keys == ENCODED_FORM_KEY && !spellsSecretField(key.group(name))) {
+                    // Read again from the next character, as maskEncodedFormSecrets does.
+                    from = key.start() + 1;
+                    continue;
+                }
+                // To the key's end only: a search on to the next mask would read the rest of the text for every key.
+                for (int at = key.start(name); at <= key.end(name); at++) {
+                    if (covered.get(at)) {
+                        return true;
+                    }
+                }
+                from = key.end();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads the token at {@code from}, an {@code eyJ} in a run that ends at {@code end}, and returns where the run is
+     * read on (#406 option A and owner cards). The header runs to the first dot and the payload to the second dot or the
+     * end of the run. If either is secret-bearing ({@link #secretBearing}) the rest of the run is masked, with the rest
+     * of the signature behind it if the token has a second dot. Otherwise both are kept and the signature right after
+     * the second dot is masked ({@link #endOfSignature}), and the run is read on after it for another token; with no
+     * signature the run is read on from the payload, as the JWT rule did before #310. Adds its mask, and the part of it
+     * inside the run, if any, to {@code tokens}.
+     */
+    private static int readToken(String text, int from, int end, Tokens tokens) {
+        // Each search stops at the run's end: past it, every token start with no dot would read the rest of the text.
+        int first = text.indexOf('.', from, end);
+        first = first < 0 ? end : first;
+        int second = first == end ? end : text.indexOf('.', first + 1, end);
+        second = second < 0 ? end : second;
         if (secretBearing(text.substring(from, first)) || (first < end && secretBearing(text.substring(first + 1, second)))) {
-            met();
-            out.append(MASK);
+            tokens.masks().add(new Mask(from, second == end ? end : endOfSignature(text, end), MASK));
+            tokens.inRuns().add(new Mask(from, end, MASK));
             return end;
         }
-        int signature = second == end ? end : second + 1;
-        while (signature < end && text.charAt(signature) != '.') {
-            signature++;
+        // No signature: the token is kept, and the run is read on from its payload, which may start a token itself.
+        int payload = first == end ? end : first + 1;
+        if (second == end) {
+            return payload;
         }
-        if (signature == second + 1 || second == end) {
-            // No signature: the token is kept, and the run is read on from its payload, which may start a token itself.
-            int next = first == end ? end : first + 1;
-            out.append(text, from, next);
-            return next;
+        int inRun = second + 1;
+        while (inRun < end && text.charAt(inRun) != '.') {
+            inRun++;
         }
-        met();
-        out.append(text, from, second + 1).append(MASK);
-        return signature;
+        int signature = inRun == end ? endOfSignature(text, end) : inRun;
+        if (signature > second + 1) {
+            tokens.masks().add(new Mask(second + 1, signature, MASK));
+        }
+        if (inRun == second + 1) {
+            return payload;
+        }
+        tokens.inRuns().add(new Mask(second + 1, inRun, MASK));
+        return inRun;
+    }
+
+    /** Where the signature that runs to {@code end}, the end of its run, ends ({@link #SIGNATURE_TAIL}). */
+    private static int endOfSignature(String text, int end) {
+        Matcher tail = SIGNATURE_TAIL.matcher(text).region(end, text.length());
+        return tail.lookingAt() ? tail.end() : end;
     }
 
     /**
@@ -1157,7 +1345,7 @@ public final class Redactor {
      * Runs {@code rules} inside the claim checks of the outermost call, opening them, sized by {@code length}, if this is
      * the outermost call.
      */
-    static <T> T withTokenChecks(int length, java.util.function.Supplier<T> rules) {
+    static <T> T withTokenChecks(int length, Supplier<T> rules) {
         if (TOKEN_CHECKS.get() != null) {
             return rules.get();
         }
@@ -2375,9 +2563,10 @@ public final class Redactor {
     /**
      * Returns an unmodifiable copy of {@code headers} (iteration order kept) in
      * which credential headers are masked and every other value is passed through
-     * {@link #redact(String)}. For {@code Authorization}-style headers the scheme
-     * is kept ({@code Bearer [REDACTED]}) so diagnostics can still tell which
-     * scheme was sent.
+     * {@link #redact(String)}. For {@code Authorization}-style headers a listed scheme
+     * ({@link #AUTH_SCHEMES}) is kept ({@code Bearer [REDACTED]}) so diagnostics can still tell which
+     * scheme was sent; any other first word may be the credential itself, and the value is masked whole,
+     * as in a tree or a header line ({@link #masked}).
      */
     public static Map<String, List<String>> redactHeaders(Map<String, List<String>> headers) {
         if (headers == null || headers.isEmpty()) {
@@ -2431,14 +2620,6 @@ public final class Redactor {
         if (!isSensitiveHeader(name)) {
             return redact(value);
         }
-        String lower = name.toLowerCase(Locale.ROOT);
-        if (lower.equals("authorization") || lower.equals("proxy-authorization")) {
-            String trimmed = value.strip();
-            int space = trimmed.indexOf(' ');
-            if (space > 0) {
-                return trimmed.substring(0, space) + " " + MASK;
-            }
-        }
-        return MASK;
+        return masked(name, value.strip());
     }
 }

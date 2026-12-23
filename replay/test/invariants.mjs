@@ -653,8 +653,14 @@ function isProse(scheme, token, rest) {
  */
 const MASKED_SCHEME = new RegExp(String.raw`\b(?:Bearer|Basic|Token|DPoP)[${WS}]+\[REDACTED\]`, 'gi');
 
-/** A run of token characters and dots, the unit a JWT is read from. */
+/**
+ * A run of token characters and dots, the unit a JWT is read from. It holds no +, / or =, or a URL's path and query would
+ * read as a token's header and payload; a signature may start with one ({@link SIGNATURE_SYMBOL}).
+ */
 const TOKEN_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
+
+/** A signature character no token run holds: +, / or =, also as a JSON escape at any depth of backslashes. */
+const SIGNATURE_SYMBOL = /[+/=]|\\+(?:\/|u00(?:2[BbFf]|3[Dd]))/y;
 
 /** Any armor header, in any letter case. */
 const ARMOR = /-----BEGIN [A-Z0-9 ]*-----/i;
@@ -1105,7 +1111,9 @@ function holdsASecret(segment, scan) {
 /**
  * Flags each JWT in `text` that keeps a signature, or whose header or payload holds a secret once decoded. In each
  * run of token characters and dots, a token starts at the first eyJ at a word start of each dot-separated piece: its
- * header runs to the next dot, its payload to the one after, and a signature is whatever follows that dot.
+ * header runs to the next dot, its payload to the one after, and a signature is whatever follows that dot: the next
+ * piece or, where the run ends at the dot, a +, / or = right behind it, plain or JSON-escaped. Only the signature's
+ * first character is read past the run, so the next run, and a token in it, is read as any other.
  */
 function judgeTokens(text, scan) {
   for (const run of text.matchAll(TOKEN_RUN)) {
@@ -1116,8 +1124,13 @@ function judgeTokens(text, scan) {
       if (at < 0) continue;
       const header = pieces[i].slice(at);
       const payload = pieces[i + 1] ?? '';
-      if (pieces[i + 2]) {
-        scan.flag('JWT signature', `${header.slice(0, 24)}.${payload.slice(0, 24)}.${pieces[i + 2].slice(0, 24)}`);
+      let signature = pieces[i + 2];
+      if (signature === '' && i + 3 === pieces.length) {
+        SIGNATURE_SYMBOL.lastIndex = run.index + run[0].length;
+        signature = SIGNATURE_SYMBOL.exec(text)?.[0];
+      }
+      if (signature) {
+        scan.flag('JWT signature', `${header.slice(0, 24)}.${payload.slice(0, 24)}.${signature.slice(0, 24)}`);
       } else if (holdsASecret(header, scan) || holdsASecret(payload, scan)) {
         scan.flag('JWT that holds a secret', `${header.slice(0, 36)}.${payload.slice(0, 36)}`);
       }
