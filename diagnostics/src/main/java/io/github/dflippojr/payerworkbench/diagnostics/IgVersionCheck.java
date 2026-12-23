@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.github.dflippojr.payerworkbench.core.DiagnosticCheck;
 import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.HookResponse;
+import io.github.dflippojr.payerworkbench.core.HttpExchange;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
 import java.util.List;
@@ -39,11 +40,18 @@ public final class IgVersionCheck implements DiagnosticCheck {
 
     @Override
     public List<Finding> evaluate(RunObservations obs) {
-        Optional<Observed> observed = fromDiscovery(obs).or(() -> fromHookResponses(obs));
+        Optional<Observed> observed = fromDiscovery(obs.discovery()).or(() -> fromHookResponses(obs));
         String expected = obs.connection().igVersion();
         if (observed.isEmpty()) {
             if (obs.discovery() == null || !Support.isSuccess(obs.discovery().status())) {
                 return List.of();
+            }
+            if (discoveryMasked(obs) || obs.hookResponses().stream()
+                    .anyMatch(hook -> Masked.mayHideWords(hook.exchange().responseBody()))) {
+                return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
+                        "What could be read of the answers does not say which version of the CRD implementation guide "
+                                + "the payer follows, and a masked part may say it.",
+                        null));
             }
             return List.of(new Finding(CHECK_ID, Severity.INFO, "Payer does not report its CRD IG version",
                     "Neither discovery nor the hook responses say which version of the CRD implementation guide "
@@ -67,6 +75,12 @@ public final class IgVersionCheck implements DiagnosticCheck {
         String want = normalize(expected);
         String got = normalize(o.version());
         if (want.equals(got)) {
+            if (discoveryMasked(obs)) {
+                return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
+                        "A hook response names the version the connection record expects, but which version discovery "
+                                + "names, which is read first, is not known.",
+                        evidence));
+            }
             return List.of(new Finding(CHECK_ID, Severity.PASS, "CRD IG version matches (" + o.version() + ")",
                     "The payer follows the CRD implementation guide version the connection record expects.",
                     evidence, null));
@@ -98,11 +112,30 @@ public final class IgVersionCheck implements DiagnosticCheck {
                 + "differ from the published IG in fields and code systems.";
     }
 
-    private static Optional<Observed> fromDiscovery(RunObservations obs) {
-        if (obs.discovery() == null || obs.discovery().status() != 200) {
+    /** Whether nothing is left of a discovery answer that {@link #fromDiscovery} would read. */
+    private static boolean discoveryMasked(RunObservations obs) {
+        return obs.discovery() != null && obs.discovery().status() == 200
+                && Masked.whole(obs.discovery().responseBody());
+    }
+
+    /**
+     * Whether {@code hookBody} names a CRD version this check FAILs against {@code expected}, when {@code discovery},
+     * which is read first, names none.
+     */
+    static boolean fails(HttpExchange discovery, String hookBody, String expected) {
+        if (expected == null || expected.isBlank() || fromDiscovery(discovery).isPresent()) {
+            return false;
+        }
+        // The check reads a recorded body, whose strings were written anew without escaped slashes.
+        Matcher m = VERSIONED_CANONICAL.matcher(hookBody.replace("\\/", "/"));
+        return m.find() && !major(normalize(expected)).equals(major(normalize(m.group(1))));
+    }
+
+    private static Optional<Observed> fromDiscovery(HttpExchange discovery) {
+        if (discovery == null || discovery.status() != 200) {
             return Optional.empty();
         }
-        Optional<JsonNode> json = Support.parseJson(obs.discovery().responseBody());
+        Optional<JsonNode> json = Support.parseJson(discovery.responseBody());
         if (json.isEmpty()) {
             return Optional.empty();
         }

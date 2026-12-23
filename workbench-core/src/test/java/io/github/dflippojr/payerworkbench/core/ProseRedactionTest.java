@@ -617,13 +617,13 @@ class ProseRedactionTest {
     @Test
     void readsEveryDecodingOfAnOutputUpToTheBoundAndCountsOnePastItAsUnsettled() {
         String chain = "x" + "\\".repeat(1) + "u005c".repeat(JsonRedaction.MAX_KEY_LEVELS - 2) + "u0041";
-        assertTrue(ProseRedaction.settled(chain, false), chain);
+        assertTrue(ProseRedaction.settled(chain, false, Redactor.ProseKeys.READ), chain);
         String past = "x\\" + "u005c".repeat(JsonRedaction.MAX_KEY_LEVELS + 1) + "u0041";
-        assertFalse(ProseRedaction.settled(past, false));
+        assertFalse(ProseRedaction.settled(past, false, Redactor.ProseKeys.READ));
         assertTrue(ProseRedaction.hasVocabulary(past));
         assertEquals(Redactor.MASK, Redactor.redact(past));
         // A decoding that shows a secret field the text spells only with escapes is not settled.
-        assertFalse(ProseRedaction.settled("\\u0022password\\u0022: \\u0022s3cr3t\\u0022", false));
+        assertFalse(ProseRedaction.settled("\\u0022password\\u0022: \\u0022s3cr3t\\u0022", false, Redactor.ProseKeys.READ));
         // One whose text rules only move a quote or a bracket is (a header line's value runs over its string's quote).
         assertEquals("{\"debug\":\"echo:\\nX-Auth-Token: [REDACTED]\"}",
                 Redactor.redact("{\"debug\":\"echo:\\nX-Auth-Token: tok\"}"));

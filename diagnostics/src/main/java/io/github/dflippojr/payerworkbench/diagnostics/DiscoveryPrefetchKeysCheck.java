@@ -34,6 +34,11 @@ public final class DiscoveryPrefetchKeysCheck implements DiagnosticCheck {
         if (discovery == null || discovery.status() != 200) {
             return List.of();
         }
+        if (Masked.whole(discovery.responseBody())) {
+            return List.of(Masked.notJudged(CHECK_ID, "Prefetch keys",
+                    "Which prefetch keys the payer's discovery document asks for is not known.",
+                    Support.describe(discovery)));
+        }
         JsonNode services = Support.parseJson(discovery.responseBody())
                 .map(json -> json.path("services"))
                 .filter(JsonNode::isArray)

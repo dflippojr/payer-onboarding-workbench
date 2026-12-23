@@ -1,0 +1,89 @@
+package io.github.dflippojr.payerworkbench.diagnostics;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.github.dflippojr.payerworkbench.core.HttpExchange;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.List;
+import java.util.function.Predicate;
+
+/**
+ * Judges a hook answer as the payer sent it, for a run whose recorded copy was masked whole and so says nothing. The
+ * result names only checks, never a text of the answer, so it can be shown. The original may be nested deeper than any
+ * recorded copy, so the rules build no paths, do not recurse and stop at the first hit.
+ */
+public final class HookAnswerRules {
+
+    private HookAnswerRules() {
+    }
+
+    /** The ids of the content checks that would FAIL {@code answer}, a JSON object; empty when none would. */
+    public static List<String> brokenBy(JsonNode answer) {
+        List<String> broken = new ArrayList<>();
+        if (ResponseSchemaCheck.fails(answer)) {
+            broken.add(ResponseSchemaCheck.CHECK_ID);
+        }
+        if (CoverageLocationCheck.fails(answer)) {
+            broken.add(CoverageLocationCheck.CHECK_ID);
+        }
+        if (CoverageInformationCheck.fails(answer)) {
+            broken.add(CoverageInformationCheck.CHECK_ID);
+        }
+        return broken;
+    }
+
+    /**
+     * {@link #brokenBy(JsonNode)}, and {@code ig.version} when {@code body}, the text of {@code answer}, names a CRD
+     * version that check would FAIL against {@code igVersion}, the connection record's.
+     */
+    public static List<String> brokenBy(JsonNode answer, String body, HttpExchange discovery, String igVersion) {
+        List<String> broken = brokenBy(answer);
+        if (IgVersionCheck.fails(discovery, body, igVersion)) {
+            broken.add(IgVersionCheck.CHECK_ID);
+        }
+        return broken;
+    }
+
+    /** Whether {@code test} holds for the resource of any action in {@code answer}. */
+    static boolean anyResource(JsonNode answer, Predicate<JsonNode> test) {
+        if (anyAction(answer.path("systemActions"), test)) {
+            return true;
+        }
+        for (JsonNode card : array(answer.path("cards"))) {
+            for (JsonNode suggestion : array(card.path("suggestions"))) {
+                if (anyAction(suggestion.path("actions"), test)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean anyAction(JsonNode actions, Predicate<JsonNode> test) {
+        for (JsonNode action : array(actions)) {
+            if (test.test(action.path("resource"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Iterable<JsonNode> array(JsonNode node) {
+        return node.isArray() ? node : List.of();
+    }
+
+    /** Whether {@code test} holds for any of {@code roots} or a node at any depth under them. */
+    static boolean anyNode(Collection<JsonNode> roots, Predicate<JsonNode> test) {
+        Deque<JsonNode> open = new ArrayDeque<>(roots);
+        while (!open.isEmpty()) {
+            JsonNode node = open.pop();
+            if (test.test(node)) {
+                return true;
+            }
+            node.forEach(open::push);
+        }
+        return false;
+    }
+}
