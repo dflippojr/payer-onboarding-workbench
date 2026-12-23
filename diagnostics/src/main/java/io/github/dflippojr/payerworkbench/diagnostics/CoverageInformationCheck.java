@@ -45,6 +45,9 @@ public final class CoverageInformationCheck implements DiagnosticCheck {
             List<CoverageInformationValidator.Violation> violations = new ArrayList<>(result.violations());
             if (violations.removeIf(CoverageInformationCheck::judgesAMaskedReference)) {
                 notJudged.add(result.location() + ": the coverage reference");
+                if (violations.isEmpty()) {
+                    continue;
+                }
             }
             judged.add(new Result(result.location(), violations));
         }

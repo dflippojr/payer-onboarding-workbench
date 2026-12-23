@@ -74,6 +74,12 @@ public final class IgVersionCheck implements DiagnosticCheck {
         String want = normalize(expected);
         String got = normalize(o.version());
         if (want.equals(got)) {
+            if (Masked.whole(obs.discovery() == null ? null : obs.discovery().responseBody())) {
+                return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
+                        "A hook response names the version the connection record expects, but which version discovery "
+                                + "names, which is read first, is not known.",
+                        evidence));
+            }
             return List.of(new Finding(CHECK_ID, Severity.PASS, "CRD IG version matches (" + o.version() + ")",
                     "The payer follows the CRD implementation guide version the connection record expects.",
                     evidence, null));
