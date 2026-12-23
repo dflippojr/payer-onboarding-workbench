@@ -21,8 +21,8 @@ class RunAttemptRulesTest {
             }
         };
 
-        assertNull(RunAttempt.brokenRules(failing, "{}", null, null));
+        assertNull(RunAttempt.brokenRules(failing, null, null, null));
         assertEquals(List.of("response.schema"),
-                RunAttempt.brokenRules(JsonNodeFactory.instance.objectNode(), "{}", null, null));
+                RunAttempt.brokenRules(JsonNodeFactory.instance.objectNode(), null, null, null));
     }
 }

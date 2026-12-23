@@ -570,6 +570,21 @@ class MaskedTextTest {
                         .map(DiagnosticCheck::id).toList();
                 assertEquals(failing, brokenBy(answer), answer);
             }
+            for (String discovery : List.of("{\"services\":[]}", "{\"extension\":{\"igVersion\":\"2.0.1\"}}",
+                    "{\"services\":[{\"id\":\"a\",\"extension\":{\"ig-version\":\"v2.0\"}}]}",
+                    "{\"extension\":{\"igVersion\":\"1.0.0\"}}", "{\"extension\":{\"igVersion\":\"2.1.0\"}}")) {
+                for (String profile : List.of("p|1.0.0", "p|2.0.1", "p|2.1.0-ballot", "p|v1", "p", "p\\u007c1.0.0",
+                        "p\\/q|1.0.0", "\\u002fp|1.0.0", "p|x http://hl7.org/fhir/us/davinci-crd/q|1.0.0",
+                        "p http://hl7.org/fhir/us/davinci-crd/q|1.0.0|2.0.1")) {
+                    String answer = "{\"cards\":[],\"x\":\"http:\\/\\/hl7.org/fhir/us/davinci-crd/" + profile + "\"}";
+                    var run = healthy().hookBody(answer);
+                    run.discovery = discovery(200, discovery);
+                    List<String> failing = new IgVersionCheck().evaluate(run.build()).stream()
+                            .filter(f -> f.severity() == Severity.FAIL).map(Finding::checkId).toList();
+                    assertEquals(failing, HookAnswerRules.brokenBy(json(answer), discovery(200, MASK), json(discovery),
+                            "2.0.1"), discovery + answer);
+                }
+            }
         }
 
         private static String inAction(String resource) {
@@ -578,22 +593,39 @@ class MaskedTextTest {
 
         @Test
         void onlyAnotherMajorCrdVersionBreaksTheVersionRule() {
-            HttpExchange silent = discovery(200, "{\"services\":[]}");
+            JsonNode silent = json("{\"services\":[]}");
             assertEquals(List.of("ig.version"), brokenBy("1.0.0", silent, "2.0.1"));
             assertEquals(List.of("ig.version"), brokenBy("1.0.0", null, "2.0.1"));
             assertEquals(List.of(), brokenBy("2.1.0", silent, "2.0.1"));
             assertEquals(List.of(), brokenBy("1.0.0", silent, null));
             assertEquals(List.of(), brokenBy("1.0.0", silent, " "));
             // Discovery is read first, and the check judges what it names.
-            assertEquals(List.of(), brokenBy("1.0.0", discovery(200,
-                    "{\"services\":[],\"extension\":{\"igVersion\":\"2.0.1\"}}"), "2.0.1"));
-            assertEquals(List.of(), HookAnswerRules.brokenBy(Support.parseJson("{\"cards\":[]}").orElseThrow(),
-                    "{\"cards\":[]}", silent, "2.0.1"));
+            assertEquals(List.of(), brokenBy("1.0.0",
+                    json("{\"services\":[],\"extension\":{\"igVersion\":\"2.0.1\"}}"), "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenBy(json("{\"cards\":[]}"), null, null, "2.0.1"));
+            // A version the recorded answer still names is the check's to judge, and only a 200 answer is read.
+            String wrong = "{\"extension\":{\"igVersion\":\"1.0.0\"}}";
+            assertEquals(List.of(), HookAnswerRules.brokenBy(json("{\"cards\":[]}"), discovery(200, wrong), json(wrong),
+                    "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenBy(json("{\"cards\":[]}"), discovery(500, MASK), json(wrong),
+                    "2.0.1"));
         }
 
-        private static List<String> brokenBy(String named, HttpExchange discovery, String recorded) {
+        /** The version rule writes the answer anew, which must work at any depth that can be read. */
+        @Test
+        void theDeepestReadableAnswerIsJudged() {
+            String answer = "{\"cards\":[],\"x\":" + "[".repeat(999) + "\"hl7.org/fhir/us/davinci-crd/p|1.0.0\""
+                    + "]".repeat(999) + "}";
+            assertEquals(List.of("ig.version"), HookAnswerRules.brokenBy(json(answer), null, null, "2.0.1"));
+        }
+
+        private static JsonNode json(String text) {
+            return Support.parseJson(text).orElseThrow();
+        }
+
+        private static List<String> brokenBy(String named, JsonNode discovery, String recorded) {
             String body = "{\"cards\":[],\"x\":\"http:\\/\\/hl7.org\\/fhir\\/us\\/davinci-crd\\/p|" + named + "\"}";
-            return HookAnswerRules.brokenBy(Support.parseJson(body).orElseThrow(), body, discovery, recorded);
+            return HookAnswerRules.brokenBy(json(body), discovery(200, MASK), discovery, recorded);
         }
 
         private static final String CARD = "{\"summary\":\"s\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}";

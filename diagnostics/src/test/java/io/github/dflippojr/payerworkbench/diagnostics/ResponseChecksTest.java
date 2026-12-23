@@ -13,12 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.dflippojr.payerworkbench.core.Finding;
 import io.github.dflippojr.payerworkbench.core.Severity;
+import io.github.dflippojr.payerworkbench.core.TextLimit;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ResponseChecksTest {
 
@@ -123,6 +125,45 @@ class ResponseChecksTest {
                     "meta":{"profile":["http://hl7.org/fhir/us/davinci-crd/StructureDefinition/profile-servicerequest|2.2.0"]}}}]}""");
             Finding f = assertOnly(check.evaluate(run.build()), Severity.WARN);
             assertTrue(f.evidence().contains("payer: 2.2.0 (from versioned profile"), f::evidence);
+        }
+
+        /** The first canonical URL that has a version counts, whatever stands between the guide's base and the version. */
+        @ParameterizedTest
+        @ValueSource(strings = {"|1.0.0", "p|1.0.0", "StructureDefinition/p/q?a=b&c=d#e|1.0.0",
+                "a-folder-with-a-long-name/another-folder-with-a-long-name/StructureDefinition/profile|1.0.0",
+                "p http://hl7.org/fhir/us/davinci-crd/q|1.0.0", "p|latest http://hl7.org/fhir/us/davinci-crd/q|1.0.0",
+                "p|1.0.0 http://hl7.org/fhir/us/davinci-crd/q|2.0.1"})
+        void readsTheFirstVersionedCanonicalUrl(String url) {
+            assertTrue(assertOnly(fromHookResponse(url), Severity.FAIL).evidence().contains("payer: 1.0.0 (from"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"p", "p|", "p|latest", "p 1.0.0", "p |1.0.0", "p\\\"|1.0.0"})
+        void readsNoVersionWhereTheUrlHasNone(String url) {
+            assertOnly(fromHookResponse(url), Severity.INFO);
+        }
+
+        private List<Finding> fromHookResponse(String url) {
+            var run = healthy().hookBody("{\"cards\":[],\"x\":\"http://hl7.org/fhir/us/davinci-crd/" + url + "\"}");
+            run.discovery = discovery(200, "{\"services\":[]}");
+            return check.evaluate(run.build());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"2.0.1", "v2.0.1", "2.0.1.0", "2.0.1.0.0", "2.0.1+build"})
+        void readsTheSameVersionInAnotherSpelling(String version) {
+            assertOnly(fromHookResponse("p|" + version.replace("v", "").replace("+build", "")), Severity.PASS);
+            var run = healthy();
+            run.discovery = discovery(200, "{\"extension\":{\"igVersion\":\"" + version + "\"}}");
+            assertOnly(check.evaluate(run.build()), Severity.PASS);
+        }
+
+        @Test
+        void quotesAVersionLikeAnyOtherTextOfThePayer() {
+            String version = "1." + "2".repeat(TextLimit.MAX_CHARS);
+            Finding f = assertOnly(fromHookResponse("p|" + version), Severity.FAIL);
+            assertTrue(f.evidence().contains("payer: " + TextLimit.cut(version) + " (from"), f::evidence);
+            assertFalse(f.title().contains(version), f::title);
         }
 
         @Test

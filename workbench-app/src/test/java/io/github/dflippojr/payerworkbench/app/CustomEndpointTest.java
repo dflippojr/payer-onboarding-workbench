@@ -364,7 +364,7 @@ class CustomEndpointTest {
 
         assertEquals("FAIL", RunVerdict.of(run).status());
         assertEquals(OnboardingRunner.PARSE_RESPONSE, RunVerdict.of(run).brokeAt());
-        assertEquals("The hook response breaks the rules of " + checks + "; its text was masked, so the problems are "
+        assertEquals("The payer's answer breaks the rules of " + checks + "; its text was masked, so the problems are "
                 + "not shown", run.steps().get(4).summary());
         var failed = run.findings().stream()
                 .filter(f -> f.severity() == io.github.dflippojr.payerworkbench.core.Severity.FAIL).toList();
