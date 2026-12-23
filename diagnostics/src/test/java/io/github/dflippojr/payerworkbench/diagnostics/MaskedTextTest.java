@@ -157,6 +157,22 @@ class MaskedTextTest {
                     reason("expired"))), Severity.PASS);
         }
 
+        @Test
+        void aMaskBehindAReadableDescriptionLeavesTheAudienceJudged() {
+            assertOnly(evaluate(AUDIENCE, verifiedCall(), challenged(
+                    "Bearer error=\"invalid_token\", error_description=\"expired\", x=" + MASK, null)), Severity.PASS);
+            assertOnlyNotJudged(evaluate(AUDIENCE, verifiedCall(), challenged(
+                    "Bearer error=\"invalid_token\", error_description=\"\", x=" + MASK, null)));
+        }
+
+        /** The evidence is the call as the report shows it, and nothing more. */
+        @Test
+        void theEvidenceOfAMaskedReasonIsTheCallOnly() {
+            HookResponse masked = challenged("Bearer error_description=\"" + MASK + "\"", null);
+            assertEquals("POST " + ORDER_SIGN_URL + " -> HTTP 401 in 300 ms",
+                    assertOnlyNotJudged(evaluate(AUDIENCE, masked)).evidence());
+        }
+
         @ParameterizedTest
         @ValueSource(strings = {"Bearer error=\"invalid_token\", error_description=\"rejected: " + MASK + "\"",
                 "Bearer realm=\"x: " + MASK, MASK})
@@ -275,7 +291,11 @@ class MaskedTextTest {
             run.discovery = discovery(200, "{\"services\":[]}");
             assertOnlyNotJudged(check.evaluate(run.build()));
 
-            run = healthy().hookBody("{\"cards\":[],\"note\":\"" + MASK + "\"}");
+            run = healthy().hookBody("{\"cards\":[],\"note\":\"see " + MASK + "\"}");
+            run.discovery = discovery(200, "{\"services\":[]}");
+            assertOnlyNotJudged(check.evaluate(run.build()));
+
+            run = healthy().hookBody("{\"cards\":[],\"note\":\"eyJhbGci.eyJpc3Mi." + MASK + "\"}");
             run.discovery = discovery(200, "{\"services\":[],\"note\":\"" + MASK + "\"}");
             Finding f = assertOnly(check.evaluate(run.build()), Severity.INFO);
             assertEquals("Payer does not report its CRD IG version", f.title());
@@ -372,7 +392,8 @@ class MaskedTextTest {
 
         @Test
         void theLengthOfAMaskedSummaryIsNotJudged() {
-            assertNotJudged(summary(Severity.INFO, "note " + MASK));
+            assertEquals("crd-order-sign (sample sample-order-sign-1): the length of cards[0].summary (limit 140)",
+                    assertNotJudged(summary(Severity.INFO, "note " + MASK)).evidence());
             assertNotJudged(summary(Severity.INFO, "note eyJhbGci.eyJpc3Mi." + MASK));
             // The mask is no part of the length: 140 characters are left, or 141.
             assertNotJudged(summary(Severity.INFO, "a".repeat(70) + MASK + "a".repeat(70)));
@@ -392,7 +413,8 @@ class MaskedTextTest {
         void aMaskedCoverageReferenceIsNotJudged() {
             var check = new CoverageInformationCheck();
             assertOnly(evaluate(check, call(200, covered("Patient/1"))), Severity.FAIL);
-            assertOnlyNotJudged(evaluate(check, call(200, covered("x/" + MASK))));
+            assertEquals("ServiceRequest/1 at crd-order-sign: systemActions[0].resource.extension[0]: the coverage reference",
+                    assertOnlyNotJudged(evaluate(check, call(200, covered("x/" + MASK)))).evidence());
 
             // Another violation keeps its severity, whatever its own text holds.
             for (String code : List.of("x", MASK)) {
@@ -402,6 +424,29 @@ class MaskedTextTest {
                 assertEquals(Severity.FAIL, both.get(0).severity());
                 assertNotJudged(both.get(1));
             }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {MASK, "Coverage/" + MASK, "Coverage/a.b." + MASK, "https://h.test/fhir/Coverage/" + MASK,
+                "https://h.test/fhir?x=" + MASK, "https://h.test/api/FHIR/R4/" + MASK, "Patient/1/Coverage/" + MASK,
+                "Coverage/1/_history/" + MASK})
+        void aReferenceThatMayNameACoverageIsNotJudged(String reference) {
+            assertOnlyNotJudged(evaluate(new CoverageInformationCheck(), call(200, covered(reference))));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"Patient/1", "Patient/1?x=" + MASK, "Patient/1 " + MASK, "Patient/" + MASK,
+                "https://h.test/fhir/MedicationRequest/1?x=" + MASK, "Coverage/1?x=" + MASK})
+        void aVisiblyWrongReferenceIsStillAFailure(String reference) {
+            assertOnly(evaluate(new CoverageInformationCheck(), call(200, covered(reference))), Severity.FAIL);
+        }
+
+        /** These violations are about the value's form or type, not about a reference that was masked. */
+        @ParameterizedTest
+        @ValueSource(strings = {"\"value" + MASK + "\":{}", "\"valueReference\":{\"type\":\"x " + MASK + "\"}"})
+        void anotherProblemWithTheCoverageIsStillAFailure(String value) {
+            String answer = covered(COVERAGE).replace("\"valueReference\":{\"reference\":\"" + COVERAGE + "\"}", value);
+            assertOnly(evaluate(new CoverageInformationCheck(), call(200, answer)), Severity.FAIL);
         }
 
         @Test
@@ -442,6 +487,14 @@ class MaskedTextTest {
             assertEquals(List.of(), evaluate(LATENCY, failed("PKIX path building failed: " + MASK)));
             assertOnly(evaluate(new TlsHandshakeCheck(), verifiedCall(), failed("request timed out: " + MASK)),
                     Severity.PASS);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"ConnectException: Connection refused; x: ", "UnresolvedAddressException: null; x: ",
+                "UnknownHostException: h.test; x: ", "NoRouteToHostException: No route to host; x: "})
+        void anotherCauseNamedBesideAMaskLeavesBothJudged(String error) {
+            assertOnly(evaluate(LATENCY, verifiedCall(), failed(error + MASK)), Severity.PASS);
+            assertOnly(evaluate(new TlsHandshakeCheck(), verifiedCall(), failed(error + MASK)), Severity.PASS);
         }
 
         @Test

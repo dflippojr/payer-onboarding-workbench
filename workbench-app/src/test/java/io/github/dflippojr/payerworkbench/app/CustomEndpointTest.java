@@ -326,6 +326,90 @@ class CustomEndpointTest {
         assertTrue(rejected.getFirst().explanation().contains("carried no credentials"), rejected.toString());
     }
 
+    /** The run judges a hook answer that was masked whole by the original, and shows only counts. */
+    @Test
+    void aHealthyHookAnswerMaskedWholePassesAndShowsNoneOfItsText(CapturedOutput output) throws Exception {
+        OnboardingRun run = maskedWhole("{\"summary\":\"marker-one\",\"indicator\":\"info\","
+                + "\"source\":{\"label\":\"marker-two\"}}", "", output);
+
+        assertTrue(run.steps().stream().allMatch(StepResult::ok), () -> run.steps().toString());
+        assertEquals("PASS", RunVerdict.of(run).status());
+        assertEquals("Parsed 1 cards and 0 system actions; the text of the response was masked, so it is not shown",
+                run.steps().get(4).summary());
+        assertTrue(run.findings().stream().anyMatch(f -> f.checkId().equals("response.schema")
+                && f.title().endsWith("could not be judged, the text was masked")), () -> run.findings().toString());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            // An indicator CDS Hooks does not define.
+            "{\"summary\":\"marker-one\",\"indicator\":\"marker-two\",\"source\":{\"label\":\"x\"}} | '' | response.schema",
+            // An entry that is no card, which the client library cannot read either.
+            "\"marker-one\" | '' | response.schema",
+            // Coverage information with nothing in it, where CRD allows it and where it does not.
+            "'' | {\"resourceType\":\"ServiceRequest\",\"extension\":[%s]} | response.coverage-information",
+            "'' | {\"resourceType\":\"Patient\",\"extension\":[%s]} | response.coverage-location, response.coverage-information"})
+    void anInvalidHookAnswerMaskedWholeStillFailsAndShowsNoneOfItsText(String card, String resource, String checks,
+            CapturedOutput output) throws Exception {
+        String extension = "{\"url\":\"http://hl7.org/fhir/us/davinci-crd/StructureDefinition/ext-coverage-information\"}";
+        OnboardingRun run = maskedWhole(card, resource.replace("%s", extension), output);
+
+        assertEquals("FAIL", RunVerdict.of(run).status());
+        assertEquals(OnboardingRunner.PARSE_RESPONSE, RunVerdict.of(run).brokeAt());
+        assertEquals("The hook response breaks the rules of " + checks + "; its text was masked, so the problems are "
+                + "not shown", run.steps().get(4).summary());
+        var failed = run.findings().stream()
+                .filter(f -> f.severity() == io.github.dflippojr.payerworkbench.core.Severity.FAIL).toList();
+        assertEquals(1, failed.size(), failed::toString);
+        assertEquals("Parse response failed after the payer answered", failed.getFirst().title());
+    }
+
+    /** The client library's own message can quote the answer, so the step does not repeat it. */
+    @Test
+    void anUnreadableHookAnswerMaskedWholeFailsWithoutTheLibrarysMessage(CapturedOutput output) throws Exception {
+        OnboardingRun run = maskedWhole("{\"summary\":\"x\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"},"
+                + "\"links\":\"marker-one\"}", "", output);
+
+        assertEquals("FAIL", RunVerdict.of(run).status());
+        assertEquals("The client library could not read the hook response; its text was masked, so the reason is not "
+                + "shown", run.steps().get(4).summary());
+    }
+
+    @Test
+    void tooManyCardsInAHookAnswerMaskedWholeAreStillCounted(CapturedOutput output) throws Exception {
+        String card = "{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}";
+        OnboardingRun run = maskedWhole(card + ("," + card).repeat(OnboardingRunner.MAX_CARDS), "", output);
+
+        assertTrue(run.findings().stream().anyMatch(f -> f.checkId().equals(OnboardingRunner.TOO_MANY_CARDS_CHECK)),
+                () -> run.findings().toString());
+    }
+
+    /** Runs against a payer whose hook answer is masked whole, and checks that no text of it shows. */
+    private OnboardingRun maskedWhole(String card, String resource, CapturedOutput output) throws Exception {
+        String actions = resource.isEmpty() ? "" : "\"systemActions\":[{\"type\":\"update\",\"description\":\"marker-three\","
+                + "\"resource\":" + resource + "}],";
+        String hookAnswer = "{\"cards\":[" + card + "]," + actions + "\"deep\":" + "[".repeat(400) + "]".repeat(400) + "}";
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        open.add(() -> server.stop(0));
+        server.createContext("/deep/cds-services", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, exchange.getRequestMethod().equals("GET")
+                    ? "{\"services\":[{\"hook\":\"order-sign\",\"id\":\"crd-order-sign\"}]}" : hookAnswer);
+        });
+        server.start();
+
+        OnboardingRun run = runner.run(custom("http://127.0.0.1:" + server.getAddress().getPort() + "/deep",
+                AuthType.NONE, null, null, null));
+
+        RunReport report = RunReport.of(run, null, null, java.time.Instant.now(), "test");
+        String shown = mapper.findAndRegisterModules().writeValueAsString(run.findings()) + run.steps()
+                + ReportRenderer.markdown(report) + ReportRenderer.html(report) + ReportRenderer.json(report) + output.getAll();
+        assertTrue(shown.contains("[REDACTED]"), shown);
+        assertFalse(shown.contains("marker-"), shown);
+        assertFalse(shown.contains("no payer response") || shown.contains("before the payer answered"), shown);
+        return run;
+    }
+
     @Test
     void longListsShowTheFirstEntriesAndCountTheRest() throws Exception {
         // Under the JSON value limit, 150 services and 150 cards still make 100 views each (#162).
