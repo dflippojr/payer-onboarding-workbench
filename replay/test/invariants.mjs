@@ -9,6 +9,8 @@
 //      header or payload holds a secret), a form secret (its key also spelled with percent escapes), a credential
 //      header line, a secret name used as a key in prose (YAML-style or single-quoted) whose value is not blank, the
 //      mask or prose, or a quoted secret name whose value is not such a form.
+//      Where such a key ends a string or a member name with nothing behind it, the value beside it (the next item of the
+//      list, the member's own value) is no number and no string but the mask, blank or prose.
 //   4. No string holds secret vocabulary next to a spelling the Redactor does not write: a JSON-looking start that
 //      does not parse, JSON whose member names repeat, or a quote or backslash that only a decoding of the string's
 //      escapes shows.
@@ -282,7 +284,10 @@ function judgeValue(value, scan, level, recorded, known = new Map()) {
   }
   if (value === null || typeof value !== 'object') return;
   if (Array.isArray(value)) {
-    for (const item of value) judgeValue(item, scan, level, recorded, known);
+    value.forEach((item, i) => {
+      if (typeof value[i - 1] === 'string') judgeLabelled(value[i - 1], item, scan);
+      judgeValue(item, scan, level, recorded, known);
+    });
     return;
   }
   const names = Object.keys(value);
@@ -297,6 +302,7 @@ function judgeValue(value, scan, level, recorded, known = new Map()) {
       // Which part of such a name a private value belongs to is not established; the Redactor masks the text.
       scan.flag('JWK member name that reads as more than one member', name);
     } else {
+      judgeLabelled(name, member, scan);
       judgeValue(member, scan, level, recorded, known);
     }
     judgeText(name, scan, level + 1);
@@ -743,6 +749,64 @@ function keepsWords(spelled) {
   while (end > 0 && (spelled[end - 1] === ' ' || spelled[end - 1] === '\t')) end--;
   const words = spelled.slice(0, end);
   return words === '' || words.split(/[ \t]+/).every(word => /^[A-Za-z]{1,15}[.)]*$/.test(word));
+}
+
+/** A character that is no value behind a key: a separator class character, a quote or a backslash. */
+const NO_VALUE = new RegExp(`[${KEY_SEPARATOR}"'\\\\]`, 'u');
+
+/** A character of the separator class. */
+const SEPARATOR = new RegExp(`[${KEY_SEPARATOR}]`, 'u');
+
+/** Where the run of characters `kind` matches that ends `text` starts, not before `from`, read back one code point at a time. */
+function startOfTail(text, kind, from = 0) {
+  let end = text.length;
+  while (end > from) {
+    const point = end - from > 1 ? text.codePointAt(end - 2) : 0;
+    const start = point > 0xFFFF ? end - 2 : end - 1;
+    if (!kind.test(text.slice(start, end))) break;
+    end = start;
+  }
+  return end;
+}
+
+/**
+ * Whether `text`, a string or member name, is a label: as spelled or at a decoding of its JSON escapes it ends in a secret
+ * key in prose (PROSE_KEY) with nothing behind the colon but separators, quotes and backslashes. Its value is then the
+ * next one: the item after the string, or the member's own value. The same rule as the Redactor's endsInAKey.
+ */
+function endsInAKey(text) {
+  const { passes, more } = decodings(text);
+  return more || passes.some(pass => {
+    const end = startOfTail(pass, NO_VALUE);
+    if (pass[end - 1] !== ':') return false;
+    PROSE_KEY.lastIndex = 0;
+    for (let m = PROSE_KEY.exec(pass); m; m = PROSE_KEY.exec(pass)) {
+      // The separators behind a key's colon hold no colon, so a match that reaches this one ends in it.
+      if (m.index + m[0].length >= end) return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Whether `value`, beside a label, may be a credential: a number, or a string that is not the mask, blank or plain prose
+ * words (keepsWords) between separators. A boolean, null, a list and an object are judged as anywhere else.
+ */
+function isLabelledSecret(value) {
+  if (typeof value === 'number') return true;
+  if (typeof value !== 'string' || value === MASK) return false;
+  let from = 0;
+  while (from < value.length) {
+    const c = String.fromCodePoint(value.codePointAt(from));
+    if (!SEPARATOR.test(c)) break;
+    from += c.length;
+  }
+  return !keepsWords(value.slice(from, startOfTail(value, SEPARATOR, from)));
+}
+
+/** Flags `value` if it may be a credential and `before`, the string before it in its list or its member's name, is a label. */
+function judgeLabelled(before, value, scan) {
+  if (isLabelledSecret(value) && endsInAKey(before)) scan.flag('value beside a label', `${before} ${JSON.stringify(value)}`);
 }
 
 /**
