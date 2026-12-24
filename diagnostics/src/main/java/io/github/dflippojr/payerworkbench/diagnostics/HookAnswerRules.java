@@ -35,12 +35,13 @@ public final class HookAnswerRules {
     }
 
     /**
-     * {@link #brokenBy(JsonNode)}, and {@code ig.version} when {@code body}, the text of {@code answer}, names a CRD
-     * version that check would FAIL against {@code igVersion}, the connection record's.
+     * {@link #brokenBy(JsonNode)}, and {@code ig.version} when that check would FAIL the CRD version against
+     * {@code igVersion}, the connection record's. {@code discovery} is the discovery answer as the payer sent it, or
+     * null when it is not JSON; a version it names is read first. {@code recorded} is the exchange the check reads.
      */
-    public static List<String> brokenBy(JsonNode answer, String body, HttpExchange discovery, String igVersion) {
+    public static List<String> brokenBy(JsonNode answer, HttpExchange recorded, JsonNode discovery, String igVersion) {
         List<String> broken = brokenBy(answer);
-        if (IgVersionCheck.fails(discovery, body, igVersion)) {
+        if (IgVersionCheck.fails(recorded, discovery, answer, igVersion)) {
             broken.add(IgVersionCheck.CHECK_ID);
         }
         return broken;

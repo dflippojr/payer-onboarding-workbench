@@ -349,6 +349,11 @@ class CustomEndpointTest {
             // A profile of another major CRD version than the connection record's.
             "'{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"},\"detail\":"
                     + "\"http:\\/\\/hl7.org\\/fhir\\/us\\/davinci-crd\\/StructureDefinition\\/marker-two|99.0.0\"}' | '' | ig.version",
+            // The same with its slashes, then its bar, spelled as JSON escapes.
+            "'{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"},\"detail\":"
+                    + "\"hl7.org\\u002ffhir\\u002fus\\u002fdavinci-crd\\u002fmarker-two|99.0.0\"}' | '' | ig.version",
+            "'{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"},\"detail\":"
+                    + "\"hl7.org/fhir/us/davinci-crd/marker-two\\u007c99.0.0\"}' | '' | ig.version",
             // Coverage information with nothing in it, where CRD allows it and where it does not.
             "'' | {\"resourceType\":\"ServiceRequest\",\"extension\":[%s]} | response.coverage-information",
             "'' | {\"resourceType\":\"Patient\",\"extension\":[%s]} | response.coverage-location, response.coverage-information"})
@@ -359,12 +364,28 @@ class CustomEndpointTest {
 
         assertEquals("FAIL", RunVerdict.of(run).status());
         assertEquals(OnboardingRunner.PARSE_RESPONSE, RunVerdict.of(run).brokeAt());
-        assertEquals("The hook response breaks the rules of " + checks + "; its text was masked, so the problems are "
+        assertEquals("The payer's answer breaks the rules of " + checks + "; its text was masked, so the problems are "
                 + "not shown", run.steps().get(4).summary());
         var failed = run.findings().stream()
                 .filter(f -> f.severity() == io.github.dflippojr.payerworkbench.core.Severity.FAIL).toList();
         assertEquals(1, failed.size(), failed::toString);
         assertEquals("Parse response failed after the payer answered", failed.getFirst().title());
+    }
+
+    /** Discovery is read first, so the version it names counts, also when its answer was masked whole. */
+    @Test
+    void theCrdVersionOfADiscoveryAnswerMaskedWholeIsReadFromTheOriginal(CapturedOutput output) throws Exception {
+        assertEquals("PASS", versionsMaskedWhole(igVersion, "99.0.0", output));
+        assertEquals("FAIL", versionsMaskedWhole("99.0.0", "99.0.0", output));
+        assertEquals("FAIL", versionsMaskedWhole("99.0.0", igVersion, output));
+    }
+
+    private String versionsMaskedWhole(String inDiscovery, String inHookAnswer, CapturedOutput output) throws Exception {
+        String discovery = "{\"services\":[{\"hook\":\"order-sign\",\"id\":\"crd-order-sign\"}],\"extension\":{"
+                + "\"igVersion\":\"" + inDiscovery + "\"},\"deep\":" + "[".repeat(400) + "]".repeat(400) + "}";
+        OnboardingRun run = maskedWhole("{\"summary\":\"marker-one\",\"indicator\":\"info\",\"source\":{\"label\":"
+                + "\"x\"},\"detail\":\"http://hl7.org/fhir/us/davinci-crd/marker-two|" + inHookAnswer + "\"}", "", discovery, output);
+        return RunVerdict.of(run).status();
     }
 
     /** The client library's own message can quote the answer, so the step does not repeat it. */
@@ -389,6 +410,11 @@ class CustomEndpointTest {
 
     /** Runs against a payer whose hook answer is masked whole, and checks that no text of it shows. */
     private OnboardingRun maskedWhole(String card, String resource, CapturedOutput output) throws Exception {
+        return maskedWhole(card, resource, "{\"services\":[{\"hook\":\"order-sign\",\"id\":\"crd-order-sign\"}]}", output);
+    }
+
+    private OnboardingRun maskedWhole(String card, String resource, String discovery, CapturedOutput output)
+            throws Exception {
         String actions = resource.isEmpty() ? "" : "\"systemActions\":[{\"type\":\"update\",\"description\":\"marker-three\","
                 + "\"resource\":" + resource + "}],";
         String hookAnswer = "{\"cards\":[" + card + "]," + actions + "\"deep\":" + "[".repeat(400) + "]".repeat(400) + "}";
@@ -396,8 +422,7 @@ class CustomEndpointTest {
         open.add(() -> server.stop(0));
         server.createContext("/deep/cds-services", exchange -> {
             exchange.getRequestBody().readAllBytes();
-            respond(exchange, exchange.getRequestMethod().equals("GET")
-                    ? "{\"services\":[{\"hook\":\"order-sign\",\"id\":\"crd-order-sign\"}]}" : hookAnswer);
+            respond(exchange, exchange.getRequestMethod().equals("GET") ? discovery : hookAnswer);
         });
         server.start();
 

@@ -575,8 +575,7 @@ final class RunAttempt {
     private Outcome parseMasked(Map<String, Object> details) {
         CdsHookResponse parsed = response;
         response = null;
-        String body = recorder.events(PayerCallPhase.HOOK).getLast().responseBody();
-        JsonNode json = readJson(body);
+        JsonNode json = readJson(recorder.events(PayerCallPhase.HOOK).getLast().responseBody());
         if (json == null || !json.isObject()) {
             return Outcome.fail("The hook response is not a JSON object");
         }
@@ -584,13 +583,13 @@ final class RunAttempt {
         if (cards > MAX_CARDS) {
             return tooManyCards(cards, details);
         }
-        List<String> broken = brokenRules(json, body, discovery, record.igVersion());
+        List<String> broken = brokenRules(json, discovery, discoveryDocument(), record.igVersion());
         if (broken == null) {
             return Outcome.fail("The rules for the hook response could not be applied; its text was masked, so the "
                     + "reason is not shown");
         }
         if (!broken.isEmpty()) {
-            return Outcome.fail("The hook response breaks the rules of " + String.join(", ", broken)
+            return Outcome.fail("The payer's answer breaks the rules of " + String.join(", ", broken)
                     + "; its text was masked, so the problems are not shown");
         }
         if (parsed == null) {
@@ -604,9 +603,9 @@ final class RunAttempt {
     }
 
     /** The checks an original answer breaks, or null when they failed: their exception could quote it. */
-    static List<String> brokenRules(JsonNode answer, String body, HttpExchange discovery, String igVersion) {
+    static List<String> brokenRules(JsonNode answer, HttpExchange recorded, JsonNode discovery, String igVersion) {
         try {
-            return HookAnswerRules.brokenBy(answer, body, discovery, igVersion);
+            return HookAnswerRules.brokenBy(answer, recorded, discovery, igVersion);
         } catch (RuntimeException e) {
             return null;
         }

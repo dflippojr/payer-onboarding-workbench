@@ -7,6 +7,7 @@ import io.github.dflippojr.payerworkbench.core.HookResponse;
 import io.github.dflippojr.payerworkbench.core.HttpExchange;
 import io.github.dflippojr.payerworkbench.core.RunObservations;
 import io.github.dflippojr.payerworkbench.core.Severity;
+import io.github.dflippojr.payerworkbench.core.TextLimit;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -28,8 +29,9 @@ public final class IgVersionCheck implements DiagnosticCheck {
     public static final String CHECK_ID = "ig.version";
 
     private static final Pattern VERSION_KEY = Pattern.compile("(?i)ig[-_.]?version");
-    private static final Pattern VERSIONED_CANONICAL = Pattern.compile(
-            "hl7\\.org/fhir/us/davinci-crd/[^\"|\\s]*\\|([0-9][0-9A-Za-z.\\-]*)");
+    /** A CRD canonical URL, with its version as the group when it has one. */
+    private static final Pattern CANONICAL = Pattern.compile(
+            "hl7\\.org/fhir/us/davinci-crd/[^\"|\\s]*+(?:\\|([0-9][0-9A-Za-z.\\-]*))?");
     private static final Pattern BUILD = Pattern.compile("\\+.*");
     private static final Pattern PRE_RELEASE = Pattern.compile("-");
 
@@ -63,14 +65,15 @@ public final class IgVersionCheck implements DiagnosticCheck {
                             + "the connection record."));
         }
         Observed o = observed.get();
-        String evidence = "payer: " + o.version() + " (from " + o.source() + "); connection record igVersion: "
+        String shown = TextLimit.cut(o.version());
+        String evidence = "payer: " + shown + " (from " + TextLimit.cut(o.source()) + "); connection record igVersion: "
                 + (expected == null ? "(not set)" : expected);
         if (expected == null || expected.isBlank()) {
             return List.of(new Finding(CHECK_ID, Severity.INFO, "Connection record has no igVersion",
-                    "The payer reports CRD implementation guide version " + o.version() + ", but the connection "
+                    "The payer reports CRD implementation guide version " + shown + ", but the connection "
                             + "record does not say which version this integration targets, so a later change on "
                             + "either side would go unnoticed.",
-                    evidence, "Set igVersion to " + o.version() + " on the connection record."));
+                    evidence, "Set igVersion to " + shown + " on the connection record."));
         }
         String want = normalize(expected);
         String got = normalize(o.version());
@@ -81,19 +84,19 @@ public final class IgVersionCheck implements DiagnosticCheck {
                                 + "names, which is read first, is not known.",
                         evidence));
             }
-            return List.of(new Finding(CHECK_ID, Severity.PASS, "CRD IG version matches (" + o.version() + ")",
+            return List.of(new Finding(CHECK_ID, Severity.PASS, "CRD IG version matches (" + shown + ")",
                     "The payer follows the CRD implementation guide version the connection record expects.",
                     evidence, null));
         }
         boolean majorDiffers = !major(want).equals(major(got));
         return List.of(new Finding(CHECK_ID, majorDiffers ? Severity.FAIL : Severity.WARN,
-                "CRD IG version mismatch: payer " + o.version() + ", record " + expected,
+                "CRD IG version mismatch: payer " + shown + ", record " + expected,
                 "The payer follows a different version of the CRD implementation guide (the Da Vinci spec that "
                         + "defines request and response shapes) than the connection record expects. "
                         + difference(want, got, majorDiffers),
                 evidence,
                 "Confirm with the payer which version they will run in production; then either update the "
-                        + "connection record's igVersion to " + o.version() + " and re-test, or ask the payer for an "
+                        + "connection record's igVersion to " + shown + " and re-test, or ask the payer for an "
                         + "endpoint on " + expected + "."));
     }
 
@@ -119,31 +122,45 @@ public final class IgVersionCheck implements DiagnosticCheck {
     }
 
     /**
-     * Whether {@code hookBody} names a CRD version this check FAILs against {@code expected}, when {@code discovery},
-     * which is read first, names none.
+     * Whether this check would FAIL against {@code expected} if it could read the originals: {@code discovery}, which
+     * is read first, and then the hook {@code answer}. A version that the {@code recorded} discovery answer still
+     * names is left to the check.
      */
-    static boolean fails(HttpExchange discovery, String hookBody, String expected) {
-        if (expected == null || expected.isBlank() || fromDiscovery(discovery).isPresent()) {
+    static boolean fails(HttpExchange recorded, JsonNode discovery, JsonNode answer, String expected) {
+        if (expected == null || expected.isBlank() || fromDiscovery(recorded).isPresent()) {
             return false;
         }
-        // The check reads a recorded body, whose strings were written anew without escaped slashes.
-        Matcher m = VERSIONED_CANONICAL.matcher(hookBody.replace("\\/", "/"));
-        return m.find() && !major(normalize(expected)).equals(major(normalize(m.group(1))));
+        Optional<String> named = recorded == null || recorded.status() != 200 || discovery == null
+                ? Optional.empty() : inDocument(discovery).map(Observed::version);
+        // Written anew, as a recorded body is, so the answer's own spelling of a character does not matter.
+        return named.or(() -> versionIn(answer.toString()))
+                .filter(version -> !major(normalize(expected)).equals(major(normalize(version)))).isPresent();
+    }
+
+    /** The version of the first CRD canonical URL in {@code text} that has one. */
+    private static Optional<String> versionIn(String text) {
+        Matcher m = CANONICAL.matcher(text);
+        while (m.find()) {
+            if (m.group(1) != null) {
+                return Optional.of(m.group(1));
+            }
+        }
+        return Optional.empty();
     }
 
     private static Optional<Observed> fromDiscovery(HttpExchange discovery) {
         if (discovery == null || discovery.status() != 200) {
             return Optional.empty();
         }
-        Optional<JsonNode> json = Support.parseJson(discovery.responseBody());
-        if (json.isEmpty()) {
-            return Optional.empty();
-        }
-        Optional<Observed> top = versionIn(json.get().path("extension"), "discovery extension");
+        return Support.parseJson(discovery.responseBody()).flatMap(IgVersionCheck::inDocument);
+    }
+
+    private static Optional<Observed> inDocument(JsonNode discovery) {
+        Optional<Observed> top = versionIn(discovery.path("extension"), "discovery extension");
         if (top.isPresent()) {
             return top;
         }
-        for (JsonNode service : json.get().path("services")) {
+        for (JsonNode service : discovery.path("services")) {
             Optional<Observed> v = versionIn(service.path("extension"),
                     "discovery extension on service " + service.path("id").asText("(no id)"));
             if (v.isPresent()) {
@@ -169,9 +186,9 @@ public final class IgVersionCheck implements DiagnosticCheck {
             if (body == null) {
                 continue;
             }
-            Matcher m = VERSIONED_CANONICAL.matcher(body);
-            if (m.find()) {
-                return Optional.of(new Observed(m.group(1), "versioned profile in " + hook.serviceId() + " response"));
+            Optional<String> version = versionIn(body);
+            if (version.isPresent()) {
+                return Optional.of(new Observed(version.get(), "versioned profile in " + hook.serviceId() + " response"));
             }
         }
         return Optional.empty();
@@ -190,11 +207,11 @@ public final class IgVersionCheck implements DiagnosticCheck {
         }
         v = BUILD.matcher(v).replaceFirst("");
         int suffix = preReleaseStart(v);
-        String numeric = v.substring(0, suffix);
-        while (numeric.endsWith(".0")) {
-            numeric = numeric.substring(0, numeric.length() - 2);
+        int end = suffix;
+        while (v.startsWith(".0", end - 2)) {
+            end -= 2;
         }
-        return numeric + v.substring(suffix);
+        return v.substring(0, end) + v.substring(suffix);
     }
 
     private static String major(String version) {
