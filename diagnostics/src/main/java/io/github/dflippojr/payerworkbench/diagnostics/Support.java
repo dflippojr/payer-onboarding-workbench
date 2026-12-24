@@ -24,8 +24,12 @@ final class Support {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    /** A JWT as it survives redaction: readable header and payload, masked signature. */
-    private static final Pattern JWT = Pattern.compile("\\beyJ[A-Za-z0-9_-]*\\.(eyJ[A-Za-z0-9_-]*)\\.");
+    /**
+     * A JWT as it survives redaction: readable header and payload (group 1), masked signature. The header is read from the
+     * first {@code eyJ} at a word start in a run of its characters, and only from there: every later one ends where it does.
+     */
+    private static final Pattern JWT = Pattern.compile("(?<![A-Za-z0-9_-])(?>[A-Za-z0-9_-]*?\\beyJ)[A-Za-z0-9_-]*+\\."
+            + "(eyJ[A-Za-z0-9_-]*+)\\.");
 
     private Support() {
     }

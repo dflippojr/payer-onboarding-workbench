@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.function.Predicate;
 
 /**
- * Judges a hook answer as the payer sent it, for a run whose recorded copy was masked whole and so says nothing. The
+ * Judges a run's answers as the payer sent them, where a recorded copy was masked whole and so says nothing. The
  * result names only checks, never a text of the answer, so it can be shown. The original may be nested deeper than any
  * recorded copy, so the rules build no paths, do not recurse and stop at the first hit.
  */
@@ -45,6 +45,17 @@ public final class HookAnswerRules {
             broken.add(IgVersionCheck.CHECK_ID);
         }
         return broken;
+    }
+
+    /**
+     * The ids of the checks that cannot judge a run because its {@code recorded} discovery answer was masked whole, and
+     * would FAIL it by the originals, as in {@link #brokenBy(JsonNode, HttpExchange, JsonNode, String)}: for a run whose
+     * hook {@code answer} the checks read themselves. Empty when discovery was not masked whole.
+     */
+    public static List<String> brokenByMaskedDiscovery(JsonNode answer, HttpExchange recorded, JsonNode discovery,
+            String igVersion) {
+        return IgVersionCheck.discoveryMasked(recorded) && IgVersionCheck.fails(recorded, discovery, answer, igVersion)
+                ? List.of(IgVersionCheck.CHECK_ID) : List.of();
     }
 
     /** Whether {@code test} holds for the resource of any action in {@code answer}. */
