@@ -352,14 +352,22 @@ public final class Redactor {
                     + "(?=[{\\[])");
 
     /**
-     * A JSON member name and its colon; group 1 is the name. Its whitespace may be escaped, as in
-     * {@link #EMBEDDED_KEY_SPACE}, so a name in text copied from inside a JSON string reads too.
+     * What may stand between a member's name and its colon where the text rules fail closed: {@link #EMBEDDED_KEY_SPACE},
+     * and an escaped colon at any depth of backslashes, read as a separator there. Each step starts on another character
+     * and is possessive, so a long run is read once.
      */
-    private static final Pattern FIELD_NAME = Pattern.compile("\"(" + NAME + ")\"" + EMBEDDED_KEY_SPACE + ":");
+    private static final String LOOSE_KEY_SPACE = "(?:[" + SEPARATOR_CHARACTERS + "]|" + BACKSLASH + "[nrt]|" + BACKSLASH
+            + "++:)*+";
+
+    /**
+     * A JSON member name and its colon; group 1 is the name. Its whitespace may be escaped, and an escaped colon counts
+     * as some ({@link #LOOSE_KEY_SPACE}), so a name in text copied from inside a JSON string reads too.
+     */
+    private static final Pattern FIELD_NAME = Pattern.compile("\"(" + NAME + ")\"" + LOOSE_KEY_SPACE + ":");
 
     /** The same inside JSON embedded in a JSON string, as {@link #EMBEDDED_JSON_FIELD} starts; it starts at the backslash. */
     private static final Pattern EMBEDDED_FIELD_NAME = Pattern.compile(
-            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + EMBEDDED_KEY_SPACE + ":");
+            BACKSLASH + "\"(" + EMBEDDED_NAME + ")" + BACKSLASH + "\"" + LOOSE_KEY_SPACE + ":");
 
     /** {@link #KTY_NAME} inside JSON embedded in a JSON string; it starts at the backslash. */
     private static final Pattern EMBEDDED_KTY_NAME = Pattern.compile(

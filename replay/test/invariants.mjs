@@ -884,10 +884,11 @@ const HEADER_LINE = new RegExp(String.raw`(?:^|(?<=[\n\r\u0085\u2028\u2029]))[ \
 /**
  * A quoted member name (2) and its colon; (1) is its quote, a plain one or, in JSON held in a JSON string, an escaped
  * one. A secret name holds only letters, _ and -, each also as a \u escape; the whitespace around the colon may be an
- * escaped line break or tab, and between the name and the colon any {@link KEY_SEPARATOR} character.
+ * escaped line break or tab, and between the name and the colon any {@link KEY_SEPARATOR} character or an escaped colon,
+ * at any depth of backslashes.
  */
 const MEMBER_SPACE = String.raw`(?:[${WS}]|\\[nrt])*`;
-const NAME_TO_COLON = String.raw`(?:[${KEY_SEPARATOR}]|\\[nrt])*`;
+const NAME_TO_COLON = String.raw`(?:[${KEY_SEPARATOR}]|\\[nrt]|\\+:)*`;
 const MEMBER_NAME = new RegExp(String.raw`(\\?")((?:[A-Za-z\u212A_-]|\\{1,2}u[0-9A-Fa-f]{4})+)\1${NAME_TO_COLON}:${MEMBER_SPACE}`, 'gu');
 
 /** Whitespace as the loose-key rule reads it: the one policy for recognizing a loosely spelled key and for judging it. */
