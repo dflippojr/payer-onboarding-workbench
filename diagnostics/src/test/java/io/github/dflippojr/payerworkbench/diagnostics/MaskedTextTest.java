@@ -611,6 +611,21 @@ class MaskedTextTest {
                     "2.0.1"));
         }
 
+        /** A readable hook answer is the checks' to judge, but not the version beside a masked discovery answer. */
+        @Test
+        void besideAReadableHookAnswerOnlyTheVersionRuleIsAskedAndOnlyWhenDiscoveryWasMasked() {
+            JsonNode silent = json("{\"services\":[]}");
+            JsonNode wrong = json("{\"extension\":{\"igVersion\":\"1.0.0\"}}");
+            JsonNode noCards = json("{}");
+            assertEquals(List.of("ig.version"),
+                    HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, MASK), wrong, "2.0.1"));
+            assertEquals(List.of(),
+                    HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, MASK), silent, "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, "{\"services\":[]}"),
+                    wrong, "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenByMaskedDiscovery(noCards, null, wrong, "2.0.1"));
+        }
+
         /** The version rule writes the answer anew, which must work at any depth that can be read. */
         @Test
         void theDeepestReadableAnswerIsJudged() {
