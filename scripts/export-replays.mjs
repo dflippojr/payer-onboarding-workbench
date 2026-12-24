@@ -1,10 +1,20 @@
 #!/usr/bin/env node
 // Static replay export; Node 22+, JDK 21, git, synthetic payers only.
 // node scripts/export-replays.mjs; EXPORT_SKIP_BUILD=1 reuses the existing jar.
+// Before removing anything, and again just before removing each, it refuses site-dist/ or
+// target/export-replays/ when it, or a folder between the repository and it, is a symlink or
+// junction; site-dist/shared/ gets the same check before it is created. Every bundle file is
+// written to a new temporary file and renamed over its name (replaceFile in
+// vendor-into-site.mjs), so a link at that name is replaced, not followed. The file's folder must
+// resolve inside site-dist/ before the temporary file is made, just before the rename, and before
+// a cleanup after a failure, and still resolve to where the temporary file was made at the last
+// two; a cleanup that fails that check is skipped. The repository folder is trusted: no other
+// process is expected to change site-dist/ or target/ while the export runs.
 import { spawnSync } from 'node:child_process';
 import { createWorkbench, root } from './workbench-lifecycle.mjs';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { realLocation, refuseLinkedPath, replaceFile } from './vendor-into-site.mjs';
 
 const out = join(root, 'site-dist');
 const work = join(root, 'target', 'export-replays');
@@ -12,9 +22,16 @@ const app = createWorkbench('EXPORT_SKIP_BUILD');
 
 async function main() {
   const jar = app.build();
-  for (const dir of [out, work]) rmSync(dir, { recursive: true, force: true });
+  for (const dir of [out, work]) refuseLinkedPath(dir, root);
+  for (const dir of [out, work]) {
+    refuseLinkedPath(dir, root);
+    rmSync(dir, { recursive: true, force: true });
+  }
   mkdirSync(join(out, 'runs'), { recursive: true });
   mkdirSync(work, { recursive: true });
+  // Every later write must land inside the site-dist/ created here.
+  const writeTo = (dir, name, data) => replaceFile(dir, name, data, { within: realOut });
+  const realOut = realLocation(out);
   const base = await app.start(jar, join(work, 'app.log'));
   async function request(path, options) {
     const response = await fetch(`${base}${path}`, { ...options, signal: AbortSignal.timeout(120_000) });
@@ -52,7 +69,7 @@ async function main() {
     if (typeof run.runId !== 'string' || !run.runId) throw new Error('Run response has no runId');
     let text = await (await request(`/api/runs/${encodeURIComponent(run.runId)}/report?format=json`)).text();
     for (const [pattern, replacement] of rewrites.values()) text = text.replace(pattern, () => replacement);
-    writeFileSync(join(out, 'runs', `${id}.json`), text);
+    writeTo(join(out, 'runs'), `${id}.json`, text);
     const report = JSON.parse(text);
     version ??= report.workbenchVersion;
     const found = report.findings.map(finding => `${finding.severity} ${finding.checkId}`);
@@ -86,15 +103,17 @@ async function main() {
     'Discovery and auth answer quickly, but the hook call is held past the latency budget.',
     'northwind-synthetic', 'slow-response', ['FAIL perf.latency']);
   await app.stop();
-  for (const name of ['replay.js', 'replay.css', 'index.html']) copyFileSync(join(root, 'replay', name), join(out, name));
+  for (const name of ['replay.js', 'replay.css', 'index.html']) writeTo(out, name, readFileSync(join(root, 'replay', name)));
   // replay.js imports the app's presentation helpers from ./shared/present.js (#286).
+  refuseLinkedPath(join(out, 'shared'), out);
   mkdirSync(join(out, 'shared'));
-  copyFileSync(join(root, 'workbench-app', 'src', 'main', 'resources', 'static', 'shared', 'present.js'), join(out, 'shared', 'present.js'));
+  writeTo(join(out, 'shared'), 'present.js',
+    readFileSync(join(root, 'workbench-app', 'src', 'main', 'resources', 'static', 'shared', 'present.js')));
   const head = spawnSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: root, encoding: 'utf8' });
   let commit = head.status === 0 ? head.stdout.trim() : 'unknown';
   const status = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: root, encoding: 'utf8' });
   if (commit !== 'unknown' && status.status === 0 && status.stdout.trim()) commit += '-dirty';
-  writeFileSync(join(out, 'manifest.json'), `${JSON.stringify({
+  writeTo(out, 'manifest.json', `${JSON.stringify({
     name: 'payer-onboarding-workbench replay bundle', workbenchVersion: version, gitCommit: commit,
     generatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     disclaimer: 'Recorded run against a synthetic mock payer; addresses rewritten to example hosts. Passing here does not prove real-payer interoperability.',

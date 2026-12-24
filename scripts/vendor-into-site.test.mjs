@@ -6,11 +6,11 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve, win32 } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { vendor } from './vendor-into-site.mjs';
+import { insidePath, vendor } from './vendor-into-site.mjs';
 
 const script = join(import.meta.dirname, 'vendor-into-site.mjs');
 const PUBLISHED = 'aaaaaaaaaaaa';
@@ -290,4 +290,243 @@ test('vendor refuses every child folder of the bundle and accepts every sibling,
   for (const name of names) {
     assert.equal(vendor(dist, resolve(dist, '..', name)), 1, `sibling ${name}`);
   }
+});
+
+// The destination is judged by where its paths really lead, not by how they are spelled.
+// Links are directory symlinks here, or junctions on Windows, which resolve the same way.
+const dirLink = (to, at) => symlinkSync(to, at, process.platform === 'win32' ? 'junction' : 'dir');
+
+// A target with one stale run, and a folder outside it with a marker file.
+function linkedFixture() {
+  const target = site('9c386b11a911');
+  const outside = mkdtempSync(join(work, 'outside-dest-'));
+  writeFileSync(join(outside, 'stale.json'), 'outside dummy marker');
+  return { target, outside };
+}
+
+const listing = dir => readdirSync(dir).sort();
+
+test('vendor refuses a destination whose runs folder links outside it, before changing anything', () => {
+  const dist = site(PUBLISHED);
+  mkdirSync(join(dist, 'runs'));
+  writeFileSync(join(dist, 'runs', 'new-run.json'), '{"new":true}');
+  const { target, outside } = linkedFixture();
+  dirLink(outside, join(target, 'runs'));
+  assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+  assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(listing(outside), ['stale.json']);
+  assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+});
+
+test('vendor refuses a destination that is, or contains, a link into the bundle, before changing anything', async t => {
+  const fresh = () => {
+    const dist = site(PUBLISHED);
+    mkdirSync(join(dist, 'runs'));
+    writeFileSync(join(dist, 'runs', 'kept.json'), '{"kept":true}');
+    return dist;
+  };
+  const unchanged = dist => {
+    assert.deepEqual(listing(dist), ['manifest.json', 'runs']);
+    assert.deepEqual(listing(join(dist, 'runs')), ['kept.json']);
+    assert.equal(readFileSync(join(dist, 'runs', 'kept.json'), 'utf8'), '{"kept":true}');
+    assert.equal(readFileSync(join(dist, 'manifest.json'), 'utf8'), manifest(PUBLISHED));
+  };
+  await t.test('the destination itself links to the bundle', () => {
+    const dist = fresh();
+    const target = join(work, `link-to-bundle-${Math.random().toString(16).slice(2)}`);
+    dirLink(dist, target);
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    unchanged(dist);
+  });
+  await t.test('the destination links to a folder inside the bundle', () => {
+    const dist = fresh();
+    const target = join(work, `link-into-bundle-${Math.random().toString(16).slice(2)}`);
+    dirLink(join(dist, 'runs'), target);
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    unchanged(dist);
+  });
+  await t.test('the destination runs folder links to the bundle runs folder', () => {
+    const dist = fresh();
+    const target = site('9c386b11a911');
+    dirLink(join(dist, 'runs'), join(target, 'runs'));
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves (outside the destination|into the bundle)/s);
+    unchanged(dist);
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+});
+
+test('vendor refuses a deeper folder or an existing output file that links outside the destination', async t => {
+  await t.test('a folder the copy writes through', () => {
+    const dist = site(PUBLISHED);
+    mkdirSync(join(dist, 'assets', 'img'), { recursive: true });
+    writeFileSync(join(dist, 'assets', 'img', 'logo.svg'), '<svg/>');
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    writeFileSync(join(target, 'runs', 'stale.json'), 'keep this run');
+    mkdirSync(join(target, 'assets'));
+    dirLink(outside, join(target, 'assets', 'img'));
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.deepEqual(listing(outside), ['stale.json']);
+    assert.equal(readFileSync(join(target, 'runs', 'stale.json'), 'utf8'), 'keep this run');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('an output file', () => {
+    const dist = site(PUBLISHED);
+    writeFileSync(join(dist, 'replay.js'), 'export {}');
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    writeFileSync(join(target, 'runs', 'stale.json'), 'keep this run');
+    symlinkSync(join(outside, 'stale.json'), join(target, 'replay.js'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(join(target, 'runs', 'stale.json'), 'utf8'), 'keep this run');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('an output file whose link leads nowhere', () => {
+    const dist = site(PUBLISHED);
+    writeFileSync(join(dist, 'replay.js'), 'export {}');
+    const { target, outside } = linkedFixture();
+    symlinkSync(join(outside, 'not-yet.js'), join(target, 'replay.js'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into/);
+    assert.ok(!existsSync(join(outside, 'not-yet.js')));
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+  await t.test('a stale run that links outside', () => {
+    const dist = site(PUBLISHED);
+    const { target, outside } = linkedFixture();
+    mkdirSync(join(target, 'runs'));
+    symlinkSync(join(outside, 'stale.json'), join(target, 'runs', 'old.json'), 'file');
+    assert.throws(() => vendor(dist, target), /Refusing to vendor into .*resolves outside the destination/s);
+    assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), manifest('9c386b11a911'));
+  });
+});
+
+test('vendor still follows links that stay inside the destination, and a destination reached through a linked parent', () => {
+  const dist = site(PUBLISHED);
+  mkdirSync(join(dist, 'runs'));
+  writeFileSync(join(dist, 'runs', 'new-run.json'), '{"new":true}');
+  const real = mkdtempSync(join(work, 'real-parent-'));
+  const parentLink = join(work, `parent-link-${Math.random().toString(16).slice(2)}`);
+  dirLink(real, parentLink);
+  const target = join(parentLink, 'workbench');
+  mkdirSync(join(target, 'recorded'), { recursive: true });
+  writeFileSync(join(target, 'recorded', 'stale.json'), '{}');
+  dirLink(join(target, 'recorded'), join(target, 'runs'));
+  assert.equal(vendor(dist, target), 2);
+  assert.deepEqual(listing(join(real, 'workbench', 'recorded')), ['new-run.json']);
+});
+
+// Junctions can only be made on Windows; the containment check is also tested with Windows paths.
+test('insidePath judges resolved Windows paths, including another drive', () => {
+  assert.equal(insidePath('C:\\site\\workbench\\runs', 'C:\\site\\workbench', win32), true);
+  assert.equal(insidePath('C:\\site\\workbench', 'C:\\site\\workbench', win32), true);
+  assert.equal(insidePath('C:\\site\\other', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('C:\\site\\workbench-2', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('D:\\site\\workbench\\runs', 'C:\\site\\workbench', win32), false);
+  assert.equal(insidePath('c:\\SITE\\Workbench\\..foo', 'C:\\site\\workbench', win32), true);
+});
+
+// Each copied file replaces whatever is at its name, instead of writing into what is there.
+test('vendor replaces an existing output that is a hard link, leaving the other name unchanged', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const { target, outside } = linkedFixture();
+  linkSync(join(outside, 'stale.json'), join(target, 'replay.js'));
+  assert.equal(vendor(dist, target), 2);
+  assert.equal(readFileSync(join(target, 'replay.js'), 'utf8'), 'export {}');
+  assert.equal(readFileSync(join(outside, 'stale.json'), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(listing(outside), ['stale.json']);
+  assert.deepEqual(listing(target), ['manifest.json', 'replay.js']);
+});
+
+test('vendor replaces an existing output that is a symlink with a regular file, without following it', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const target = site('9c386b11a911');
+  mkdirSync(join(target, 'keep'));
+  writeFileSync(join(target, 'keep', 'original.js'), 'site file');
+  symlinkSync(join(target, 'keep', 'original.js'), join(target, 'replay.js'), 'file');
+  assert.equal(vendor(dist, target), 2);
+  assert.ok(lstatSync(join(target, 'replay.js')).isFile(), 'replay.js must be a regular file');
+  assert.equal(readFileSync(join(target, 'replay.js'), 'utf8'), 'export {}');
+  assert.equal(readFileSync(join(target, 'keep', 'original.js'), 'utf8'), 'site file');
+  assert.deepEqual(listing(target), ['keep', 'manifest.json', 'replay.js']);
+});
+
+test('vendor leaves no temporary file behind when a copy cannot replace its name', () => {
+  const dist = site(PUBLISHED);
+  writeFileSync(join(dist, 'replay.js'), 'export {}');
+  const target = site('9c386b11a911');
+  mkdirSync(join(target, 'replay.js'));
+  writeFileSync(join(target, 'replay.js', 'inside.txt'), 'site file');
+  assert.throws(() => vendor(dist, target));
+  assert.deepEqual(listing(target).filter(name => name.includes('.vendor-')), []);
+  assert.equal(readFileSync(join(target, 'replay.js', 'inside.txt'), 'utf8'), 'site file');
+});
+
+// The shared check the exporter and the workbench log use before removing or opening a path.
+test('refuseLinkedPath refuses a linked folder or file under its trusted base, and accepts plain paths', async () => {
+  const { refuseLinkedPath } = await import('./vendor-into-site.mjs');
+  assert.equal(typeof refuseLinkedPath, 'function');
+  const base = mkdtempSync(join(work, 'linked-path-'));
+  const outside = mkdtempSync(join(work, 'linked-outside-'));
+  writeFileSync(join(outside, 'file.txt'), 'outside dummy marker');
+  mkdirSync(join(base, 'plain', 'deeper'), { recursive: true });
+  writeFileSync(join(base, 'plain', 'log.txt'), '');
+  assert.doesNotThrow(() => refuseLinkedPath(join(base, 'plain', 'deeper', 'not-yet', 'x'), base));
+  assert.doesNotThrow(() => refuseLinkedPath(join(base, 'plain', 'log.txt'), base));
+  dirLink(outside, join(base, 'target'));
+  assert.throws(() => refuseLinkedPath(join(base, 'target', 'export-replays'), base), /Refusing .*target/);
+  assert.throws(() => refuseLinkedPath(join(base, 'target'), base), /Refusing .*target/);
+  symlinkSync(join(outside, 'file.txt'), join(base, 'plain', 'leaf.txt'), 'file');
+  assert.throws(() => refuseLinkedPath(join(base, 'plain', 'leaf.txt'), base), /Refusing .*leaf\.txt/);
+  linkSync(join(outside, 'file.txt'), join(base, 'plain', 'hard.txt'));
+  assert.throws(() => refuseLinkedPath(join(base, 'plain', 'hard.txt'), base), /Refusing .*hard\.txt/);
+  assert.throws(() => refuseLinkedPath(outside, base), /Refusing .*outside/);
+  assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'outside dummy marker');
+});
+
+// The folder a file is written in is resolved again just before the rename and before any
+// cleanup. hooks run at those two moments so the tests can replace the folder deterministically.
+function swapFixture() {
+  const within = realpathSync(mkdtempSync(join(work, 'swap-dest-')));
+  const outside = mkdtempSync(join(work, 'swap-outside-'));
+  mkdirSync(join(within, 'sub'));
+  writeFileSync(join(outside, 'replay.js'), 'outside dummy marker');
+  // Replace within/sub by a link to outside; plant a file named like the temporary file there.
+  const swap = temp => {
+    renameSync(join(within, 'sub'), join(within, 'sub-moved'));
+    dirLink(outside, join(within, 'sub'));
+    writeFileSync(join(outside, basename(temp)), 'outside dummy marker');
+  };
+  return { within, outside, swap };
+}
+
+test('replaceFile refuses to rename when its folder is replaced by a link after the temporary file is made', async () => {
+  const { replaceFile } = await import('./vendor-into-site.mjs');
+  const { within, outside, swap } = swapFixture();
+  let planted;
+  assert.throws(() => replaceFile(join(within, 'sub'), 'replay.js', 'export {}', {
+    within, hooks: { beforeRename: temp => { planted = basename(temp); swap(temp); } },
+  }), /Refusing/);
+  assert.ok(planted, 'the beforeRename hook must run');
+  assert.equal(readFileSync(join(outside, 'replay.js'), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(outside, planted), 'utf8'), 'outside dummy marker');
+  assert.deepEqual(readdirSync(outside).sort(), [planted, 'replay.js'].sort());
+});
+
+test('replaceFile skips the cleanup when its folder is replaced by a link after a failed rename, and reports the failure', async () => {
+  const { replaceFile } = await import('./vendor-into-site.mjs');
+  const { within, outside, swap } = swapFixture();
+  mkdirSync(join(within, 'sub', 'replay.js'));
+  writeFileSync(join(within, 'sub', 'replay.js', 'inside.txt'), 'site file');
+  let planted;
+  assert.throws(() => replaceFile(join(within, 'sub'), 'replay.js', 'export {}', {
+    within, hooks: { beforeCleanup: temp => { planted = basename(temp); swap(temp); } },
+  }), error => ['EISDIR', 'ENOTEMPTY', 'EEXIST', 'EPERM'].includes(error.code));
+  assert.ok(planted, 'the beforeCleanup hook must run');
+  assert.equal(readFileSync(join(outside, planted), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(outside, 'replay.js'), 'utf8'), 'outside dummy marker');
+  assert.equal(readFileSync(join(within, 'sub-moved', 'replay.js', 'inside.txt'), 'utf8'), 'site file');
 });
