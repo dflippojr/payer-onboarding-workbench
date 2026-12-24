@@ -388,6 +388,48 @@ class CustomEndpointTest {
         return RunVerdict.of(run).status();
     }
 
+    /**
+     * Whichever of the two answers was masked whole, the verdict on the CRD version is the one the readable answers get:
+     * discovery is read first, then the hook answer. Nothing of a masked answer shows.
+     */
+    @ParameterizedTest
+    @CsvSource({"right, right, PASS", "right, wrong, PASS", "right, none, PASS", "wrong, right, FAIL", "wrong, wrong, FAIL",
+            "wrong, none, FAIL", "none, right, PASS", "none, wrong, FAIL", "none, none, PASS"})
+    void theCrdVersionGetsTheSameVerdictWhicheverAnswerWasMaskedWhole(String inDiscovery, String inHookAnswer,
+            String verdict, CapturedOutput output) throws Exception {
+        for (boolean discoveryMasked : new boolean[] {false, true}) {
+            for (boolean hookMasked : new boolean[] {false, true}) {
+                int before = output.getAll().length();
+                OnboardingRun run = runAgainst(
+                        answer("\"services\":[{\"hook\":\"order-sign\",\"id\":\"crd-order-sign\"}]",
+                                inDiscovery.equals("none") ? "\"title\":\"discovery-text\""
+                                        : "\"title\":\"discovery-text\",\"extension\":{\"igVersion\":\""
+                                                + (inDiscovery.equals("right") ? igVersion : "98.0.0") + "\"}", discoveryMasked),
+                        answer("\"cards\":[{\"summary\":\"hook-text\",\"indicator\":\"info\",\"source\":{\"label\":\"x\"}}]",
+                                "\"note\":\"http://hl7.org/fhir/us/davinci-crd/p" + switch (inHookAnswer) {
+                                    case "right" -> "|" + igVersion;
+                                    case "wrong" -> "|99.0.0";
+                                    default -> "";
+                                } + "\"", hookMasked));
+
+                String shown = shown(run) + output.getAll().substring(before);
+                String which = "discovery masked: " + discoveryMasked + ", hook answer masked: " + hookMasked;
+                assertEquals(verdict, RunVerdict.of(run).status(), () -> which + ": " + run.findings());
+                assertFalse(discoveryMasked && (shown.contains("discovery-text") || shown.contains("98.0.0")), which);
+                assertFalse(hookMasked && (shown.contains("hook-text") || shown.contains("99.0.0")), which);
+                if (discoveryMasked) {
+                    assertTrue(run.findings().stream().noneMatch(f -> f.checkId().equals("ig.version")
+                            && f.severity() != io.github.dflippojr.payerworkbench.core.Severity.INFO), () -> which + run.findings());
+                }
+            }
+        }
+    }
+
+    /** A JSON object of these members, with one nested too deep to be recorded if it is to be masked whole. */
+    private static String answer(String members, String more, boolean masked) {
+        return "{" + members + "," + more + (masked ? ",\"deep\":" + "[".repeat(400) + "]".repeat(400) : "") + "}";
+    }
+
     /** The client library's own message can quote the answer, so the step does not repeat it. */
     @Test
     void anUnreadableHookAnswerMaskedWholeFailsWithoutTheLibrarysMessage(CapturedOutput output) throws Exception {
@@ -418,6 +460,17 @@ class CustomEndpointTest {
         String actions = resource.isEmpty() ? "" : "\"systemActions\":[{\"type\":\"update\",\"description\":\"marker-three\","
                 + "\"resource\":" + resource + "}],";
         String hookAnswer = "{\"cards\":[" + card + "]," + actions + "\"deep\":" + "[".repeat(400) + "]".repeat(400) + "}";
+        OnboardingRun run = runAgainst(discovery, hookAnswer);
+
+        String shown = shown(run) + output.getAll();
+        assertTrue(shown.contains("[REDACTED]"), shown);
+        assertFalse(shown.contains("marker-"), shown);
+        assertFalse(shown.contains("no payer response") || shown.contains("before the payer answered"), shown);
+        return run;
+    }
+
+    /** A run against a payer that gives these two answers. */
+    private OnboardingRun runAgainst(String discovery, String hookAnswer) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         open.add(() -> server.stop(0));
         server.createContext("/deep/cds-services", exchange -> {
@@ -425,17 +478,15 @@ class CustomEndpointTest {
             respond(exchange, exchange.getRequestMethod().equals("GET") ? discovery : hookAnswer);
         });
         server.start();
-
-        OnboardingRun run = runner.run(custom("http://127.0.0.1:" + server.getAddress().getPort() + "/deep",
+        return runner.run(custom("http://127.0.0.1:" + server.getAddress().getPort() + "/deep",
                 AuthType.NONE, null, null, null));
+    }
 
+    /** Everything a run shows: its findings and steps, and its report in every format. */
+    private String shown(OnboardingRun run) throws Exception {
         RunReport report = RunReport.of(run, null, null, java.time.Instant.now(), "test");
-        String shown = mapper.findAndRegisterModules().writeValueAsString(run.findings()) + run.steps()
-                + ReportRenderer.markdown(report) + ReportRenderer.html(report) + ReportRenderer.json(report) + output.getAll();
-        assertTrue(shown.contains("[REDACTED]"), shown);
-        assertFalse(shown.contains("marker-"), shown);
-        assertFalse(shown.contains("no payer response") || shown.contains("before the payer answered"), shown);
-        return run;
+        return mapper.findAndRegisterModules().writeValueAsString(run.findings()) + run.steps()
+                + ReportRenderer.markdown(report) + ReportRenderer.html(report) + ReportRenderer.json(report);
     }
 
     @Test
