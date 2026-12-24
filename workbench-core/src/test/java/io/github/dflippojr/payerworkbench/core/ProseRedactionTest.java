@@ -325,12 +325,147 @@ class ProseRedactionTest {
         assertEquals(List.of(), failures.subList(0, Math.min(3, failures.size())),
                 () -> failures.size() + " of " + total + " texts kept a secret");
         // Controls: letters that look alike but lower-case to something else are not secret on the tree, nor here.
-        for (String name : List.of("pa\u017F\u017Fword", "pa\u0455\u0455word", "\u0430pikey", "cl\u0131entsecret")) {
+        for (String name : List.of("pa\u0455\u0455word", "\u0430pikey", "cl\u0131entsecret")) {
             assertFalse(Redactor.isSecretKey(name), name);
             for (String text : List.of("note \"" + name + "\":\"kept\" end", "note " + name + "=kept&x=1")) {
                 assertEquals(text, Redactor.redact(text));
             }
         }
+    }
+
+    /** {@code name} in each spelling that folds to it: every one of the letter's places, each place alone, and both letters. */
+    private static java.util.Set<String> foldedSpellings(String name) {
+        java.util.Set<String> spellings = new java.util.LinkedHashSet<>();
+        for (int at = name.indexOf('s'); at >= 0; at = name.indexOf('s', at + 1)) {
+            spellings.add(name.substring(0, at) + Redactor.LONG_S + name.substring(at + 1));
+        }
+        spellings.add(name.replace('s', Redactor.LONG_S));
+        spellings.add(name.replace('s', Redactor.LONG_S).replace('k', Redactor.KELVIN));
+        spellings.add(name.toUpperCase(java.util.Locale.ROOT).replace('S', Redactor.LONG_S));
+        spellings.removeIf(spelling -> spelling.indexOf(Redactor.LONG_S) < 0);
+        return spellings;
+    }
+
+    /** {@code text} with the letters that fold to an ASCII one in place of it. */
+    private static String unfolded(String text) {
+        return text.replace(Redactor.LONG_S, 's').replace(Redactor.KELVIN, 'k');
+    }
+
+    /**
+     * A secret name is judged the same way wherever it stands: in every spelling that folds to it, a member name (in JSON
+     * that reads, in JSON that does not and in prose, plainly, as escapes and in a JSON string), a form key at every place
+     * one may start, a header line and a key without quotes are redacted as the ASCII spelling is there.
+     */
+    @Test
+    void judgesASecretNameTheSameWayWhereverItStandsInEverySpellingThatFoldsToIt() {
+        String marker = "FAKE-FOLD5-v";
+        List<String> names = new ArrayList<>(concat(List.copyOf(Redactor.SECRET_FIELDS), List.copyOf(Redactor.SENSITIVE_HEADERS)));
+        names.addAll(List.of("client_secret", "access-token", "_secret", "secret_", "pass__word"));
+        List<String> contexts = List.of("{\"@\":\"#\"}", "{\"@\":{\"x\":[\"#\"]}}", "{\"a\":[{\"@\":\"#\"}],\"b\":1}",
+                "note {\"@\":\"#\"} end", "{\"a\":1,\"a\":2,\"@\":\"#\"}", "{\"a\" 1,\"@\":\"#\"}", "{\"@\":\"#",
+                "note \"@\":\"#\" end", "note \\\"@\\\":\\\"#\\\" end", "note \"@\" : [\"#\"] end",
+                "@=#", "note @=#&x=1", "a=1&@=#", "GET /token?@=# 200", "x\\n@=#", "x-@=#", "-@=#",
+                "a=%41&@=#", "@%5F=#", "a=1&%5F@=# end", "x\\n@%5F=#",
+                "@: #", "GET / HTTP/1.1\n@: #\n\n", "GET / HTTP/1.1\\n@: #\\r\\n", "'@': '#'", "note @: #", "{@: \"#\"}",
+                "{\"a\" 1, @: \"#\"}", "[\"@:\",\"#\"]");
+        List<String> wrong = new ArrayList<>();
+        int masked = 0;
+        int texts = 0;
+        for (String name : names) {
+            for (String spelling : foldedSpellings(name)) {
+                assertTrue(Redactor.isSecretKey(spelling), spelling);
+                for (String context : contexts) {
+                    for (boolean held : new boolean[] {false, true}) {
+                        String plain = context.replace("@", spelling).replace("#", marker);
+                        String text = held ? JSON.writeValueAsString(Map.of("body", plain)) : plain;
+                        String out = Redactor.redact(text);
+                        texts++;
+                        masked += out.contains(marker) ? 0 : 1;
+                        if (!unfolded(out).equals(unfolded(Redactor.redact(unfolded(text))))) {
+                            wrong.add(text + " -> " + out);
+                        }
+                    }
+                }
+                // The letter as a JSON escape spells the same name.
+                String escaped = spelling.replace(String.valueOf(Redactor.LONG_S), "\\u017F").replace(String.valueOf(Redactor.KELVIN), "\\u212a");
+                for (String text : List.of("{\"" + escaped + "\":\"" + marker + "\"}", "note \"" + escaped + "\":\"" + marker + "\"")) {
+                    texts++;
+                    if (leaksAtAnyDecoding(Redactor.redact(text), marker)) {
+                        wrong.add(text);
+                    }
+                }
+            }
+        }
+        int total = texts;
+        assertEquals(List.of(), wrong.subList(0, Math.min(3, wrong.size())), () -> wrong.size() + " of " + total + " texts wrong");
+        assertTrue(masked > total / 2, masked + " of " + total + " texts masked");
+        // Header maps ask the same question.
+        assertEquals(Map.of("\u017Fet-cookie", List.of(Redactor.MASK)), Redactor.redactHeaders(Map.of("\u017Fet-cookie", List.of(marker))));
+    }
+
+    /**
+     * A name some of whose characters are percent escapes starts at a word start or right after a long s, which is no
+     * letter before a name, whatever stands before that one; its value is masked and a name that is none is kept.
+     */
+    @Test
+    void readsAnEncodedFormKeyFromEveryPlaceOneMayStart() {
+        String value = "f0rmS3cret-synth.42";
+        String s = String.valueOf(Redactor.LONG_S);
+        for (String before : List.of("", "a=1&", "x\\n", s, "x" + s, "1" + s, "%41" + s, s + s, s + s + s + s + "x" + s, "%4" + s)) {
+            for (String key : List.of("pass%77ord", "pa" + s + s + "%77ord", "%70a" + s + "sword", "client%5F" + s + "ecret", "_%73ecret",
+                    "client_%C5%BFecret", "acce" + s + s + "%2Dtoken", "client%5Fa" + s + s + "ertion")) {
+                assertEquals(before + key + "=" + Redactor.MASK + "&x=1", Redactor.redact(before + key + "=" + value + "&x=1"));
+            }
+        }
+        for (String kept : List.of("pass%77ordx=", "pass%77ord" + s + "=")) {
+            assertEquals(kept + value, Redactor.redact(kept + value));
+        }
+    }
+
+    /**
+     * A value may hold the next key's name, its colon too or not: masking the first may not take the name that shows the
+     * second value to be a secret. Every pair of neighbours is read in ASCII letters and with a long s, as text, inside a
+     * JSON string and before JSON that does not read; both values are masked, and the output reads the same again.
+     */
+    @Test
+    void masksTheValueOfAKeyThatStandsInTheValueOfTheKeyBeforeIt() {
+        String first = "f1rstS3cret-synth.42";
+        String second = "s3condS3cret-synth.43";
+        List<String> wrong = new ArrayList<>();
+        int texts = 0;
+        for (String before : List.of("secret=#", "client%5Fsecret=#", "note secret=#", "a=1&secret=#", "secret: #", "Set-Cookie: #",
+                "x\\nSet-Cookie: #")) {
+            for (String between : List.of(",", ";", "", ", ", " ", "&", "\\u0026", "\\\\n")) {
+                for (String after : List.of("password: #", ";api_key: #", "'password': '#'", "password:\t#", "password : #", "id_token\n: #",
+                        "id_token\\n: #", "id_token \\r\\n: #", "id_token\\u003a #", "\\u0022password\\u0022: \\u0022#", "password:\"#\"",
+                        "\\\\nCookie: #", "\\u000aCookie: #", "password: x id_token\n: #")) {
+                    // With no separator a full stop ends the first value, so that a word starts behind it.
+                    String join = between.isEmpty() && !after.startsWith(";") && !after.startsWith("\\") ? "." : between;
+                    String ascii = before.replace("#", first) + join + after.replace("#", second);
+                    for (String plain : List.of(ascii, ascii.replaceFirst("(?<=^|[^a-z])s(?=ecret)|(?<=client%5F)s|(?i)s(?=et-)", String.valueOf(Redactor.LONG_S)))) {
+                        for (String text : List.of(plain, "{\"body\":" + JSON.writeValueAsString(plain) + "}", "lead {\"b\":[" + JSON.writeValueAsString(plain) + "]} tail",
+                                plain + " {\"broken")) {
+                            texts++;
+                            String out = Redactor.redact(text);
+                            if (leaksAtAnyDecoding(out, first) || leaksAtAnyDecoding(out, second) || !out.equals(Redactor.redact(out))) {
+                                wrong.add(text + " -> " + out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        int total = texts;
+        assertEquals(List.of(), wrong.subList(0, Math.min(3, wrong.size())), () -> wrong.size() + " of " + total + " texts wrong");
+        // A key whose value is words is no secret, and what stands on the next line is kept.
+        for (String s : List.of("s", String.valueOf(Redactor.LONG_S))) {
+            assertEquals(s + "ecret=" + Redactor.MASK + " see the docs\nnext line",
+                    Redactor.redact(s + "ecret=" + first + ",password: see the docs\nnext line"));
+            assertEquals(s + "ecret=" + Redactor.MASK + " " + Redactor.MASK + "\nnext line",
+                    Redactor.redact(s + "ecret=" + first + ",password: " + second + "\nnext line"));
+        }
+        // Of a header line quoted in another and longer than it, no mask can tell where the first ends.
+        assertEquals(Redactor.MASK, Redactor.redact("Cookie: " + first + " \\\\nX-Api-Key: " + second + "\\r\\nnext \"line"));
     }
 
     /**
@@ -407,7 +542,7 @@ class ProseRedactionTest {
         int small = 1 << 11;
         int large = small * 4;
         List<String> failures = new ArrayList<>();
-        for (String run : List.of("_", "-", "_-", "\\u005f", "\\\\u005f", "a_")) {
+        for (String run : List.of("_", "-", "_-", "\\u005f", "\\\\u005f", "a_", "\u017F", "\u017Fa", "%41\u017F", "%C5%BF", "\u212A")) {
             for (int which = 0; which < 6; which++) {
                 String smallText = runText(which, run, small);
                 String largeText = runText(which, run, large);

@@ -76,9 +76,10 @@ test('flags a secret object or array in parsed JSON', () => {
 const SECRET_NAMES = ['client_secret', 'clientSecret', 'CLIENT-SECRET', 'access_token', 'refresh_token', 'id_token',
   'password', 'api_key', 'apiKey', 'private_key', 'secret', 'client_assertion', 'assertion', 'Authorization',
   'proxy-authorization', 'Cookie', 'Set-Cookie', 'X-Api-Key', 'api-key', 'x-auth-token', 'x-access-token',
-  'x-client-secret', '__client__secret__', 'pass-word', 'api\u212Aey'];
+  'x-client-secret', '__client__secret__', 'pass-word', 'api\u212Aey',
+  '\u017Fecret', 'pa\u017F\u017Fword', '\u017Fet-coo\u212Aie'];
 const NOT_SECRET_NAMES = ['client_id', 'token_type', 'secretary', 'secrets', 'passwords', 'key', 'token', 'cookies',
-  'x-api-keys', 'client secret', 'client.secret', 'authorization_code', 'd', 'k', 'ſecret'];
+  'x-api-keys', 'client secret', 'client.secret', 'authorization_code', 'd', 'k', '\u017Fpassword'];
 /** Values no secret name may keep, as JSON. */
 const UNMASKED_VALUES = ['"s3cr3t"', '""', '" "', '","', '0', '90000000035', 'true', 'false', '{}', '{"x":"y"}',
   '["s3cr3t"]', '[1]', '[null]', '"[REDACTED] "', '" [REDACTED]"', '"[REDACTED]x"', '"x[REDACTED]"',
@@ -1341,6 +1342,9 @@ test('agrees with the Redactor on an escaped colon before a field\'s colon, and 
   assert.deepEqual(wrong, []);
 });
 
+/** What may stand between a member's closing quote and its value with an escaped colon in it: before a plain colon, or in its place. */
+const SEPARATORS = ['\\:', '\\\\:', ' \\:', '\\: ', '\t\\\\:\u00a0', '\\:\\:'].flatMap(form => [`${form}:`, form]);
+
 test('reads the same separator forms before a member\'s colon as the Redactor, through all three entry points', () => {
   // RedactorTest.masksAMembersValueBehindEverySeparatorFormTheCheckReads holds the Redactor to the same shapes.
   const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
@@ -1353,9 +1357,9 @@ test('reads the same separator forms before a member\'s colon as the Redactor, t
   const over = [];
   let judged = 0;
   for (const field of [...generic, ...jwk]) {
-    for (const colon of ['\\:', '\\\\:', ' \\:', '\\: ', '\t\\\\:\u00a0', '\\:\\:']) {
+    for (const colon of SEPARATORS) {
       for (const value of [...live, 'null', `"${MASK}"`]) {
-        const spelled = field.replace('@', `${colon}:`) + value;
+        const spelled = field.replace('@', colon) + value;
         for (const shape of [`{${spelled}}`, `{"n":1,${spelled}}`, `note ${spelled}`]) {
           for (let level = 0; level <= 2; level++) {
             const text = heldAt(shape, level);
@@ -1363,18 +1367,20 @@ test('reads the same separator forms before a member\'s colon as the Redactor, t
             const verdicts = entryPoints(text);
             if (live.includes(value) && !verdicts.every(Boolean)) missed.push(text);
             // Masked or null: accepted between braces, and anywhere judged as with a space in the escaped colon's place.
-            const spaced = entryPoints(heldAt(shape.replace(`${colon}:`, `${colon.replace(/\\+:/g, ' ')}:`), level));
+            const spaced = entryPoints(heldAt(shape.replace(colon, `${colon.replace(/\\+:|:$/g, ' ')}:`), level));
             if (!live.includes(value) && (shape.startsWith('{') ? verdicts.some(Boolean) : verdicts.some((flag, i) => flag !== spaced[i]))) over.push(text);
           }
         }
       }
     }
   }
-  assert.equal(judged, 19 * 6 * 8 * 3 * 3);
+  assert.equal(judged, 19 * 12 * 8 * 3 * 3);
   assert.deepEqual(missed.slice(0, 3), [], `${missed.length} live values not flagged at every entry point`);
   assert.deepEqual(over.slice(0, 3), [], `${over.length} masked or null values not judged as behind a space`);
   // A name that is no secret name, and a private member's name outside a JWK, keep their values.
-  for (const text of ['{"note"\\::"dummyV4lue9"}', '{"d"\\::"dummyV4lue9"}']) assert.deepEqual(entryPoints(text), [false, false, false]);
+  for (const text of ['{"note"\\::"dummyV4lue9"}', '{"d"\\::"dummyV4lue9"}', '{"note"\\:"dummyV4lue9"}', '{"d"\\:"dummyV4lue9"}']) {
+    assert.deepEqual(entryPoints(text), [false, false, false]);
+  }
 });
 
 for (const [name, [rows, maskedRows]] of Object.entries(SPACE_LIKE_GRIDS)) {
@@ -1834,6 +1840,73 @@ test('flags a form secret whose key is spelled with percent escapes, and accepts
     'a=1%26%63lient_secret=f0rmS3cret-synth.42', 'q=caf%C3%A9&page=2']) {
     assertAccepted(text);
   }
+});
+
+test('judges a secret name the same way wherever it stands, in every spelling that folds to it, at every entry point', () => {
+  // ProseRedactionTest.judgesASecretNameTheSameWayWhereverItStandsInEverySpellingThatFoldsToIt holds the Redactor to the
+  // same contexts: a member name, a form key at every place one may start, a header line and a key without quotes.
+  const unfolded = text => text.replaceAll('\u017F', 's').replaceAll('\u212A', 'k');
+  const spellings = name => [...name.matchAll(/s/gi)].map(m => `${name.slice(0, m.index)}\u017F${name.slice(m.index + 1)}`)
+    .concat(name.replace(/s/gi, '\u017F'), name.replace(/s/gi, '\u017F').replace(/k/gi, '\u212A'), name.toUpperCase().replaceAll('S', '\u017F'));
+  const names = ['password', 'client_secret', 'accessToken', 'secret', 'client_assertion', 'assertion', '_secret', 'secret_', 'pass__word',
+    'set-cookie', 'x-access-token', 'x-client-secret'];
+  const contexts = ['{"@":"#"}', '{"@":{"x":["#"]}}', '{"a":[{"@":"#"}],"b":1}', 'note {"@":"#"} end', '{"a":1,"a":2,"@":"#"}',
+    '{"a" 1,"@":"#"}', '{"@":"#', 'note "@":"#" end', 'note \\"@\\":\\"#\\" end', 'note "@" : ["#"] end', '@=#', 'note @=#&x=1', 'a=1&@=#',
+    'GET /token?@=# 200', 'x\\n@=#', 'x-@=#', '-@=#', 'a=%41&@=#', '@%5F=#', 'a=1&%5F@=# end', 'x\\n@%5F=#',
+    '@: #', 'GET / HTTP/1.1\n@: #\n\n', 'GET / HTTP/1.1\\n@: #\\r\\n', "'@': '#'", 'note @: #', '{@: "#"}', '{"a" 1, @: "#"}', '["@:","#"]'];
+  const wrong = [];
+  let judged = 0;
+  let live = 0;
+  for (const name of names) {
+    for (const spelling of spellings(name)) {
+      for (const context of contexts) {
+        for (const value of ['FAKE-FOLD5-v', MASK]) {
+          const text = context.replace('@', spelling).replace('#', value);
+          const verdicts = shapeEntryPoints(text);
+          judged++;
+          if (verdicts.every(Boolean)) live++;
+          if (verdicts.join() !== shapeEntryPoints(unfolded(text)).join()) wrong.push(text);
+        }
+      }
+    }
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} of ${judged} texts judged unlike the ASCII spelling`);
+  assert.ok(live > judged / 4, `${live} of ${judged} texts flagged`);
+});
+
+test('reads an encoded form key from every place one may start, as the Redactor does', () => {
+  // ProseRedactionTest.readsAnEncodedFormKeyFromEveryPlaceOneMayStart: a long s before a name is no letter of it.
+  const s = '\u017F';
+  for (const before of ['', 'a=1&', 'x\\n', s, `x${s}`, `1${s}`, `%41${s}`, s + s, `${s.repeat(4)}x${s}`, `%4${s}`]) {
+    for (const key of ['pass%77ord', `pa${s}${s}%77ord`, `%70a${s}sword`, `client%5F${s}ecret`, '_%73ecret', 'client_%C5%BFecret',
+      `acce${s}${s}%2Dtoken`, `client%5Fa${s}${s}ertion`]) {
+      assert.deepEqual(shapeEntryPoints(`${before}${key}=f0rmS3cret-synth.42&x=1`), [true, true, true, true, true], before + key);
+      assert.deepEqual(shapeEntryPoints(`${before}${key}=${MASK}&x=1`), [false, false, false, false, false], before + key);
+    }
+  }
+  for (const kept of ['pass%77ordx=', `pass%77ord${s}=`]) assertAccepted(`${kept}f0rmS3cret-synth.42`);
+});
+
+test('flags a key that stands in the value of the key before it, and accepts both masked', () => {
+  // ProseRedactionTest.masksTheValueOfAKeyThatStandsInTheValueOfTheKeyBeforeIt: each rule reads the text as it came, so the
+  // second key is flagged behind a first value that is masked, too.
+  const wrong = [];
+  const second = 's3condS3cret-synth.43';
+  for (const first of ['secret=', 'client%5Fsecret=', 'secret: ', 'Set-Cookie: '].flatMap(key => [key, key.replace(/s(?=ecret|et-)/i, '\u017F')])) {
+    for (const between of [',', ';', ', ', ' ', '&']) {
+      for (const [after, close] of [['password: ', ''], ["'password': '", "'"], ['password:\t', ''], ['password : ', ''], ['id_token\n: ', ''],
+        ['id_token\\n: ', ''], ['id_token\\u003a ', '']]) {
+        const text = value => `${first}${value}${between}${after}`;
+        for (const value of ['f1rstS3cret-synth.42', MASK]) {
+          if (!shapeEntryPoints(`${text(value)}${second}${close}`).every(Boolean)) wrong.push(`${text(value)}${second}${close}`);
+        }
+      }
+    }
+    // As the Redactor writes both: a form key's value ends at a space, the others run to the end of the line.
+    const masked = `${first}${MASK}${first.endsWith('=') ? ` ${MASK}` : ''}\nnext line`;
+    if (shapeEntryPoints(masked).some(Boolean)) wrong.push(masked);
+  }
+  assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} texts judged wrong`);
 });
 
 test('flags a secret key in prose written YAML-style or single-quoted, and accepts it masked or as prose', () => {

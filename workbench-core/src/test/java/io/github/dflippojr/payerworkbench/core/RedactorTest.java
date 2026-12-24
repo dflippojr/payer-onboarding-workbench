@@ -2125,9 +2125,13 @@ class RedactorTest {
     /** What may stand between a member's closing quote and its colon when an escaped colon is part of it. */
     private static final List<String> SEPARATOR_FORMS = List.of("\\:", "\\\\:", " \\:", "\\: ", "\t\\\\:\u00a0", "\\:\\:");
 
+    /** What ends such a separator: a plain colon behind it, or nothing, where it stands for the colon itself. */
+    private static final List<String> SEPARATOR_ENDS = List.of(":", "");
+
     @Test
     void masksAMembersValueBehindEverySeparatorFormTheCheckReads() {
-        // An escaped colon between a member's closing quote and its colon reads as a separator there: a secret field's or
+        // An escaped colon behind a member's closing quote reads as a separator there, before the member's colon or in its
+        // place: a secret field's or
         // JWK private member's value of any kind is masked, at JSON-in-string levels 0 to 2, braced or after prose, as a
         // text and in a tree. replay/test/leaks.test.mjs checks the check's verdict on the same shapes. A null and a value
         // that already is the mask are read as behind a space.
@@ -2143,10 +2147,10 @@ class RedactorTest {
         List<String> wrong = new ArrayList<>();
         int texts = 0;
         for (String field : fields) {
-            for (String colon : SEPARATOR_FORMS) {
+            for (String colon : separators()) {
                 for (String member : List.of("\"" + value + "\"", value, "90210777", "{\"a\":\"" + value + "\"}",
                         "[\"" + value + "\"]", "\"" + value)) {
-                    String spelled = field.replace("@", colon + ":") + member;
+                    String spelled = field.replace("@", colon) + member;
                     for (String shape : List.of("{" + spelled + "}", "{\"n\":1," + spelled + "}", "note " + spelled)) {
                         for (int level = 0; level <= 2; level++) {
                             String in = atLevel(shape, level);
@@ -2162,7 +2166,7 @@ class RedactorTest {
                 }
             }
         }
-        assertEquals(19 * 6 * 6 * 3 * 3 * 3, texts);
+        assertEquals(19 * 12 * 6 * 3 * 3 * 3, texts);
         int total = texts;
         assertEquals(List.of(), wrong.subList(0, Math.min(3, wrong.size())),
                 () -> wrong.size() + " of " + total + " texts keep the value");
@@ -2170,21 +2174,27 @@ class RedactorTest {
         assertEquals("note \"password\"\\::\"" + Redactor.MASK + "\"", Redactor.redact("note \"password\"\\::\"" + value + "\""));
         // A null or masked value is kept between braces, and after prose wherever it is with a space there instead.
         for (String field : fields) {
-            for (String colon : SEPARATOR_FORMS) {
+            for (String colon : separators()) {
                 for (String member : List.of("null", "\"" + Redactor.MASK + "\"")) {
                     for (int level = 0; level <= 2; level++) {
-                        assertKept(atLevel("{" + field.replace("@", colon + ":") + member + "}", level));
-                        String text = atLevel("note " + field.replace("@", colon + ":") + member, level);
-                        String spaced = atLevel("note " + field.replace("@", colon.replaceAll("\\\\+:", " ") + ":") + member, level);
+                        assertKept(atLevel("{" + field.replace("@", colon) + member + "}", level));
+                        String text = atLevel("note " + field.replace("@", colon) + member, level);
+                        String spaced = atLevel("note " + field.replace("@", colon.replaceAll("\\\\+:|:$", " ") + ":") + member, level);
                         assertEquals(Redactor.redact(spaced).equals(spaced), Redactor.redact(text).equals(text), text);
                     }
                 }
             }
         }
         // A name that is no secret name, and a private member's name outside a JWK, keep their values.
-        for (String kept : List.of("{\"note\"\\::\"" + value + "\"}", "{\"d\"\\::\"" + value + "\"}")) {
+        for (String kept : List.of("{\"note\"\\::\"" + value + "\"}", "{\"d\"\\::\"" + value + "\"}",
+                "{\"note\"\\:\"" + value + "\"}", "{\"d\"\\:\"" + value + "\"}")) {
             assertKept(kept);
         }
+    }
+
+    /** Every {@link #SEPARATOR_FORMS} with each of its {@link #SEPARATOR_ENDS}. */
+    private static List<String> separators() {
+        return SEPARATOR_FORMS.stream().flatMap(form -> SEPARATOR_ENDS.stream().map(end -> form + end)).toList();
     }
 
     /** {@code text} held in a JSON string {@code level} times, each time as {@code {"body":"..."}}, its other characters as they are. */
