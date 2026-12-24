@@ -2131,10 +2131,9 @@ class RedactorTest {
     @Test
     void masksAMembersValueBehindEverySeparatorFormTheCheckReads() {
         // An escaped colon behind a member's closing quote reads as a separator there, before the member's colon or in its
-        // place: a secret field's or
-        // JWK private member's value of any kind is masked, at JSON-in-string levels 0 to 2, braced or after prose, as a
-        // text and in a tree. replay/test/leaks.test.mjs checks the check's verdict on the same shapes. A null and a value
-        // that already is the mask are read as behind a space.
+        // place: a secret field's or JWK private member's value of any kind is masked, at JSON-in-string levels 0 to 2,
+        // braced or after prose, as a text and in a tree. replay/test/leaks.test.mjs checks the check's verdict on the same
+        // shapes. A null and a value that already is the mask are read as behind plain separators.
         String value = "dummyV4lue9";
         List<String> fields = new ArrayList<>();
         for (String name : List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
@@ -2172,15 +2171,21 @@ class RedactorTest {
                 () -> wrong.size() + " of " + total + " texts keep the value");
         // After prose the text up to the member's colon stays.
         assertEquals("note \"password\"\\::\"" + Redactor.MASK + "\"", Redactor.redact("note \"password\"\\::\"" + value + "\""));
-        // A null or masked value is kept between braces, and after prose wherever it is with a space there instead.
+        // A null or masked value is kept wherever it is with plain separators there instead: between braces always, but
+        // behind a colon and a no-break space, which JSON does not know and no rule skips.
         for (String field : fields) {
             for (String colon : separators()) {
                 for (String member : List.of("null", "\"" + Redactor.MASK + "\"")) {
                     for (int level = 0; level <= 2; level++) {
-                        assertKept(atLevel("{" + field.replace("@", colon) + member + "}", level));
+                        String braced = atLevel("{" + field.replace("@", colon) + member + "}", level);
+                        if (colon.endsWith("\u00a0")) {
+                            assertFalse(Redactor.redact(braced).equals(braced), braced);
+                        } else {
+                            assertKept(braced);
+                        }
                         String text = atLevel("note " + field.replace("@", colon) + member, level);
-                        String spaced = atLevel("note " + field.replace("@", colon.replaceAll("\\\\+:|:$", " ") + ":") + member, level);
-                        assertEquals(Redactor.redact(spaced).equals(spaced), Redactor.redact(text).equals(text), text);
+                        String plain = atLevel("note " + field.replace("@", withPlainColon(colon)) + member, level);
+                        assertEquals(Redactor.redact(plain).equals(plain), Redactor.redact(text).equals(text), text);
                     }
                 }
             }
@@ -2195,6 +2200,11 @@ class RedactorTest {
     /** Every {@link #SEPARATOR_FORMS} with each of its {@link #SEPARATOR_ENDS}. */
     private static List<String> separators() {
         return SEPARATOR_FORMS.stream().flatMap(form -> SEPARATOR_ENDS.stream().map(end -> form + end)).toList();
+    }
+
+    /** {@code separator} with its last colon plain and each escaped one before it a space. */
+    private static String withPlainColon(String separator) {
+        return separator.replaceAll("\\\\+:(?=[^:]*:)", " ").replaceAll("\\\\+:", ":");
     }
 
     /** {@code text} held in a JSON string {@code level} times, each time as {@code {"body":"..."}}, its other characters as they are. */

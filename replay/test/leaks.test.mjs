@@ -1366,9 +1366,11 @@ test('reads the same separator forms before a member\'s colon as the Redactor, t
             judged++;
             const verdicts = entryPoints(text);
             if (live.includes(value) && !verdicts.every(Boolean)) missed.push(text);
-            // Masked or null: accepted between braces, and anywhere judged as with a space in the escaped colon's place.
-            const spaced = entryPoints(heldAt(shape.replace(colon, `${colon.replace(/\\+:|:$/g, ' ')}:`), level));
-            if (!live.includes(value) && (shape.startsWith('{') ? verdicts.some(Boolean) : verdicts.some((flag, i) => flag !== spaced[i]))) over.push(text);
+            // Masked or null: accepted between braces, but behind a colon and a no-break space, which JSON does not know. After
+            // prose judged as with plain separators there, a space for each escaped colon before the last one.
+            const plain = entryPoints(heldAt(shape.replace(colon, colon.replace(/\\+:(?=[^:]*:)/g, ' ').replace(/\\+:/, ':')), level));
+            const expected = shape.startsWith('{') ? verdicts.map(() => colon.endsWith('\u00a0')) : plain;
+            if (!live.includes(value) && verdicts.some((flag, i) => flag !== expected[i])) over.push(text);
           }
         }
       }
@@ -1376,7 +1378,7 @@ test('reads the same separator forms before a member\'s colon as the Redactor, t
   }
   assert.equal(judged, 19 * 12 * 8 * 3 * 3);
   assert.deepEqual(missed.slice(0, 3), [], `${missed.length} live values not flagged at every entry point`);
-  assert.deepEqual(over.slice(0, 3), [], `${over.length} masked or null values not judged as behind a space`);
+  assert.deepEqual(over.slice(0, 3), [], `${over.length} masked or null values not judged as behind plain separators`);
   // A name that is no secret name, and a private member's name outside a JWK, keep their values.
   for (const text of ['{"note"\\::"dummyV4lue9"}', '{"d"\\::"dummyV4lue9"}', '{"note"\\:"dummyV4lue9"}', '{"d"\\:"dummyV4lue9"}']) {
     assert.deepEqual(entryPoints(text), [false, false, false]);
@@ -1671,6 +1673,9 @@ test('reads what stands between a name and its colon in work that grows with its
   }
   shapes['separators in the names of literals'] = n => `%7Bpa${'_'.repeat(n)}ssworx`;
   shapes['many literals that nearly match'] = n => '%7Bpassworx: '.repeat(n / 13);
+  shapes['places where an encoded key may start'] = n => `${'\u017F'.repeat(n)}pass%77orx=v`;
+  shapes['encoded places where a key may start'] = n => `${'%41\u017F'.repeat(n / 4)}=v`;
+  shapes['long s in a member name'] = n => `note "pa${'\u017F'.repeat(n)}word":"x"`;
   const time = text => Math.min(...Array.from({ length: 5 }, () => {
     const start = performance.now();
     findTextLeaks(text);

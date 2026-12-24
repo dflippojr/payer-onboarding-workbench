@@ -511,6 +511,7 @@ class ProseRedactionTest {
 
         @Override
         public CharSequence subSequence(int start, int end) {
+            reads += end - start;
             return text.subSequence(start, end);
         }
 
@@ -572,6 +573,36 @@ class ProseRedactionTest {
                 assertFalse(leaksAtAnyDecoding(out, marker), () -> text.substring(0, 80));
             }
         }
+    }
+
+    /**
+     * An encoded form key is looked for in work that grows linearly with the length of the text, also where a key may start
+     * at many places of one long run: the characters read are counted at two lengths.
+     */
+    @Test
+    void readsAnEncodedFormKeyInWorkThatGrowsLinearlyWithItsLength() {
+        List<String> failures = new ArrayList<>();
+        int small = 1 << 11;
+        for (String run : List.of("\u017F", "%C5%BF", "%41\u017F", "a", "%61", "_", "\\n", "\u017F1", "\u017Fpass%77orz=", "a%62=")) {
+            for (String end : List.of("", "=v", "pass%77orz=v", "\u017Fpass%77ord=v")) {
+                long few = keyReads(run.repeat(small / run.length()) + end);
+                long many = keyReads(run.repeat(4 * small / run.length()) + end);
+                if (many > 6 * few + 4096) {
+                    failures.add(run + " " + end + ": " + few + " -> " + many);
+                }
+            }
+        }
+        assertEquals(List.of(), failures);
+    }
+
+    /** The characters read to look for an encoded form key in every run of {@code text}. */
+    private static long keyReads(String text) {
+        CountedText counted = new CountedText(text);
+        java.util.regex.Matcher run = Redactor.ENCODED_KEY_RUN.matcher(counted);
+        while (run.find()) {
+            Redactor.encodedKeyStart(counted, run.start(), run.end());
+        }
+        return counted.reads;
     }
 
     /**
