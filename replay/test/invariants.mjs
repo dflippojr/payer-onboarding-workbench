@@ -903,8 +903,16 @@ const GAP = String.raw`(?:${LOOSE_SPACE}|["']|\\+(?:u[0-9A-Fa-f]{4}|[A-Za-z"]))*
  */
 const SECRET_NAME = new RegExp(`(?<![_-])${FIELD_KEY}|${HEADER_NAME.replaceAll('-', '[_-]?')}`, 'gi');
 
+/**
+ * SECRET_NAME with its letters folded (foldedLetter) and spelled out, read without the i flag: the name of a key in
+ * object-literal spelling. LITERAL_KEY and the reading of its value (holdsALiteralKey) share it, so that a key that
+ * starts a literal is always a secret name.
+ */
+const LITERAL_NAME = new RegExp(`(?<![_-])${FOLDED_FIELD_KEY}|${SENSITIVE_HEADERS.map(name => name.split('')
+  .map(letter => (letter === '-' ? '[_-]?' : foldedLetter(letter))).join('')).join('|')}`, 'g');
+
 /** A secret name without quotes, its colon and the quote that opens its value: a key in object-literal spelling. */
-const LITERAL_KEY = new RegExp(`${LOOSE_SPACE}*(?:${SECRET_NAME.source})${LOOSE_SPACE}*:${LOOSE_SPACE}*"`, 'yiu');
+const LITERAL_KEY = new RegExp(`${LOOSE_SPACE}*(?:${LITERAL_NAME.source})${LOOSE_SPACE}*:${LOOSE_SPACE}*"`, 'yu');
 
 /** A run of base64 or base64url characters that may spell an opening brace first: its first six bits are those of {. */
 const BASE64_OF_A_BRACE = /(?<![A-Za-z0-9+/_-])e[A-Za-z0-9+/_-]{11,}/g;
@@ -914,7 +922,7 @@ function holdsALiteralKey(text) {
   for (let at = text.indexOf('{'); at >= 0; at = text.indexOf('{', at + 1)) {
     LITERAL_KEY.lastIndex = at + 1;
     // One reading from the first such start on, as for a JSON-looking start that does not parse.
-    if (LITERAL_KEY.test(text)) return namesAKey(SECRET_NAME, text.slice(at), false);
+    if (LITERAL_KEY.test(text)) return namesAKey(LITERAL_NAME, text.slice(at), false);
   }
   return false;
 }
