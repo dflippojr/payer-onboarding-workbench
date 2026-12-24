@@ -1035,6 +1035,42 @@ test('decision 11: a percent-decoding is read around escapes that are not UTF-8,
   assert.deepEqual(wrong.slice(0, 12), [], `${wrong.length} forms wrong`);
 });
 
+test('decisions 10 and 11: an encoded object-literal key is read by the same names as a key in prose, at every entry point', () => {
+  const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text })].map(leaks => leaks.length > 0);
+  // Each name in other spellings that a key in prose is read by (foldedLetter): one letter everywhere or only where it stands
+  // last, another letter, and both.
+  const firstLetter = name => name.replace(/s/gi, '\u017F');
+  const firstLetterOnce = name => name.replace(/s(?=[^s]*$)/i, '\u017F');
+  const secondLetter = name => name.replace(/k/gi, '\u212A');
+  const names = new Set(['password', 'client_secret', 'clientSecret', 'access_token', 'refresh_token', 'id_token', 'api_key', 'apiKey',
+    'private_key', 'secret', 'client_assertion', 'PASSWORD', 'set-cookie', 'X-Access-Token', 'x-client-secret', 'x-api-key', 'cookie']
+    .flatMap(name => [firstLetter(name), firstLetterOnce(name), secondLetter(name), firstLetter(secondLetter(name))]).filter(name => /[\u017F\u212A]/.test(name)));
+  const ENCODINGS = {
+    'percent-encoded as a whole': (name, value) => encodeURIComponent(`{${name}: "${value}"}`),
+    'only the key percent-encoded': (name, value) => `{${encodeURIComponent(name)}: "${value}"}`,
+    'percent-encoded beside bytes that are not UTF-8': (name, value) => `%FF ${encodeURIComponent(`{${name}: "${value}"}`)} %E2%80`,
+    'base64': (name, value) => Buffer.from(`{${name}: "${value}"}`).toString('base64'),
+    'base64url': (name, value) => Buffer.from(`{ ${name} : "${value}>?"}`).toString('base64url'),
+    'base64, a later key': (name, value) => Buffer.from(`{password: "${MASK}", ${name}: "${value}"}`).toString('base64'),
+  };
+  const CONTEXTS = [text => text, text => `payer said: ${text} and more`, text => JSON.stringify({ note: text, n: 1 }), text => `GET /search?filter=${text}&page=2`];
+  const wrong = [];
+  let judged = 0;
+  for (const name of names) {
+    for (const [encoding, spell] of Object.entries(ENCODINGS)) {
+      for (const place of CONTEXTS) {
+        judged++;
+        if (!entryPoints(place(spell(name, 'FAKE-literal-0005'))).every(Boolean)) wrong.push(`${name}, ${encoding}, not flagged`);
+        if (encoding !== 'base64url' && entryPoints(place(spell(name, MASK))).some(Boolean)) wrong.push(`${name}, ${encoding}, flagged masked`);
+      }
+    }
+  }
+  assert.equal(judged, names.size * 6 * 4);
+  assert.deepEqual(wrong.slice(0, 6), [], `${wrong.length} of ${judged} forms wrong`);
+  // A name that only resembles a secret one is any key.
+  for (const spell of Object.values(ENCODINGS).slice(0, 5)) assert.deepEqual(entryPoints(spell('pa\u017F\u017Fage', 'FAKE-literal-0005')), [false, false, false]);
+});
+
 test('decision 8c: a recorded text that ends in a masked quoted secret member is accepted inside a bundle file too', () => {
   const B = '\\';
   const inFile = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })), findJsonLeaks({ responseBody: text }),
