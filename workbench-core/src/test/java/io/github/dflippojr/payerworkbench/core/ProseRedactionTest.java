@@ -440,6 +440,36 @@ class ProseRedactionTest {
     }
 
     /**
+     * What stands between a secret member's name and its colon is read in work that grows linearly with its length, by
+     * every pattern that reads a name, also where no colon ends it and with a name before each of many runs: the
+     * characters read are counted at two lengths.
+     */
+    @Test
+    void everyNamePatternReadsWhatStandsBeforeAMembersColonInWorkThatGrowsLinearlyWithItsLength() {
+        List<String> failures = new ArrayList<>();
+        int small = 1 << 11;
+        for (String run : List.of("\\", "\\:", "\\\\:", " ", "\\n", " \\: ", "\\\\\\n:")) {
+            for (String quote : List.of("\"", "\\\"")) {
+                String name = quote + "password" + quote;
+                List<java.util.function.IntFunction<String>> texts = List.of(
+                        n -> "note " + name + run.repeat(n / run.length()) + "x",
+                        n -> "note " + name + run.repeat(n / run.length()) + ":" + quote + "value" + quote,
+                        n -> (name + run.repeat(32)).repeat(n / 32) + "x");
+                for (int which = 0; which < texts.size(); which++) {
+                    for (java.util.regex.Pattern pattern : Redactor.NAME_PATTERNS) {
+                        long few = reads(pattern, texts.get(which).apply(small));
+                        long many = reads(pattern, texts.get(which).apply(small * 4));
+                        if (many > 6 * few + 4096) {
+                            failures.add(which + " " + run + " " + pattern.pattern().substring(0, 40) + ": " + few + " -> " + many);
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), failures);
+    }
+
+    /**
      * A text with {@code run} repeated to {@code length} characters inside a name that nearly matches a secret one: before
      * it, inside it and before a form key's equals sign, in a quoted member, a member in a JSON string, a form and a
      * header line.

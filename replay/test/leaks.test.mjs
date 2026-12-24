@@ -1229,11 +1229,12 @@ const GRIDS = {
 const NOT_CURRENT_OUTPUTS = ['agreement-main-grid'];
 
 /**
- * Grids of current Redactor outputs judged on their outputs, at all three entry points, with their row counts: each holds
- * shapes the Redactor must mask as it masks the same shape with a space in one place (RedactorTest checks that).
+ * Grids of current Redactor outputs judged on both sides at all three entry points, with their row counts and how many of
+ * their rows the Redactor masks: each holds shapes the Redactor must mask as it masks the same shape with a space in one
+ * place (RedactorTest checks that), among them values that already are the mask or null.
  */
-const OUTPUT_GRIDS = {
-  'generic-separator-unicode-grid': 11940,
+const SPACE_LIKE_GRIDS = {
+  'generic-separator-unicode-grid': [11940, 9560],
 };
 
 /**
@@ -1246,7 +1247,7 @@ const SEPARATOR_CLASS_GRIDS = {
 
 test('judges every committed scanner grid', () => {
   const committed = readdirSync(here(GRID_DIR)).map(file => file.replace(/\.json\.gz$/, '')).sort();
-  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(OUTPUT_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
+  assert.deepEqual(committed, [...Object.keys(GRIDS), ...Object.keys(SPACE_LIKE_GRIDS), ...Object.keys(SEPARATOR_CLASS_GRIDS),
     'member-boundary-name-grid', 'prose-key-line-end-grid', ...Object.keys(CREDENTIAL_SHAPE_GRIDS), ...NOT_CURRENT_OUTPUTS].sort());
   const totals = Object.values(GRIDS).reduce(([rows, masked], [r, m]) => [rows + r, masked + m], [0, 0]);
   assert.deepEqual(totals, [205_388, 201_087]);
@@ -1304,14 +1305,55 @@ test('agrees with the Redactor on an escaped colon before a field\'s colon, and 
   assert.deepEqual(wrong, []);
 });
 
-for (const [name, rows] of Object.entries(OUTPUT_GRIDS)) {
-  test(`accepts every Redactor output at all three entry points, none holding the value: ${name} (${rows} rows)`, () => {
+test('reads the same separator forms before a member\'s colon as the Redactor, through all three entry points', () => {
+  // RedactorTest.masksAMembersValueBehindEverySeparatorFormTheCheckReads holds the Redactor to the same shapes.
+  const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
+    findJsonLeaks({ responseBody: text })].map(leaks => leaks.length > 0);
+  const generic = ['password', 'client_secret', 'access_token', 'refresh_token', 'id_token', 'api_key', 'private_key',
+    'secret', 'client_assertion', 'assertion', 'apiKey'].map(name => `"${name}"@`);
+  const jwk = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k'].map(name => `"kty":"${name === 'k' ? 'oct' : 'RSA'}","${name}"@`);
+  const live = ['"dummyV4lue9"', 'dummyV4lue9', '90210777', '{"a":"dummyV4lue9"}', '["dummyV4lue9"]', '"dummyV4lue9'];
+  const missed = [];
+  const over = [];
+  let judged = 0;
+  for (const field of [...generic, ...jwk]) {
+    for (const colon of ['\\:', '\\\\:', ' \\:', '\\: ', '\t\\\\:\u00a0', '\\:\\:']) {
+      for (const value of [...live, 'null', `"${MASK}"`]) {
+        const spelled = field.replace('@', `${colon}:`) + value;
+        for (const shape of [`{${spelled}}`, `{"n":1,${spelled}}`, `note ${spelled}`]) {
+          for (let level = 0; level <= 2; level++) {
+            const text = heldAt(shape, level);
+            judged++;
+            const verdicts = entryPoints(text);
+            if (live.includes(value) && !verdicts.every(Boolean)) missed.push(text);
+            // Masked or null: accepted between braces, and anywhere judged as with a space in the escaped colon's place.
+            const spaced = entryPoints(heldAt(shape.replace(`${colon}:`, `${colon.replace(/\\+:/g, ' ')}:`), level));
+            if (!live.includes(value) && (shape.startsWith('{') ? verdicts.some(Boolean) : verdicts.some((flag, i) => flag !== spaced[i]))) over.push(text);
+          }
+        }
+      }
+    }
+  }
+  assert.equal(judged, 19 * 6 * 8 * 3 * 3);
+  assert.deepEqual(missed.slice(0, 3), [], `${missed.length} live values not flagged at every entry point`);
+  assert.deepEqual(over.slice(0, 3), [], `${over.length} masked or null values not judged as behind a space`);
+  // A name that is no secret name, and a private member's name outside a JWK, keep their values.
+  for (const text of ['{"note"\\::"dummyV4lue9"}', '{"d"\\::"dummyV4lue9"}']) assert.deepEqual(entryPoints(text), [false, false, false]);
+});
+
+for (const [name, [rows, maskedRows]] of Object.entries(SPACE_LIKE_GRIDS)) {
+  test(`flags every row the Redactor masks and accepts every Redactor output at all three entry points, none holding the value: ${name} (${rows} rows)`, () => {
     // #368: a field whose name is followed by a Unicode format or control separator before its colon, read as a space.
     const pairs = grid(name);
     const entryPoints = text => [findTextLeaks(text), invariants.findFileLeaks(JSON.stringify({ responseBody: text })),
       findJsonLeaks({ responseBody: text })].map(leaks => leaks.length > 0);
     const outputsFlagged = pairs.filter(([, out]) => entryPoints(out).some(Boolean));
     const valuesKept = pairs.filter(([, out]) => out.includes('s3p4r4t0r'));
+    // Every row the Redactor masks (its output is not only the input's canonical spelling) is flagged as it came.
+    const masked = pairs.filter(([input, out]) => out !== canonical(input)).map(([input]) => input);
+    const missed = masked.filter(input => !entryPoints(input).every(Boolean));
+    assert.equal(masked.length, maskedRows, 'rows the Redactor masks');
+    assert.deepEqual(missed.slice(0, 3), [], `${missed.length} of ${masked.length} masked rows not flagged at every entry point`);
     assert.equal(pairs.length, rows, 'rows');
     assert.equal(valuesKept.length, 0, `${valuesKept.length} of ${rows} outputs keep the value`);
     assert.equal(outputsFlagged.length, 0, `${outputsFlagged.length} of ${rows} outputs flagged`);
@@ -1570,6 +1612,34 @@ test('reads long hostile texts in work that grows with their length, not its squ
     findJsonLeaks({ responseBody: text });
     const elapsed = performance.now() - start;
     if (elapsed > 10_000) slow.push(`${shape}: ${Math.round(elapsed)} ms`);
+  }
+  assert.deepEqual(slow, []);
+});
+
+test('reads what stands between a name and its colon in work that grows with its length: eight times the text, far less than 64 times the work', () => {
+  const runs = {
+    'backslashes': '\\', 'escaped colons': '\\:', 'twice escaped colons': '\\\\:', 'spaces': ' ', 'escaped line breaks': '\\n',
+  };
+  const shapes = {};
+  for (const [kind, run] of Object.entries(runs)) {
+    shapes[`${kind} after one name`] = n => `note "password"${run.repeat(n / run.length)}x`;
+    shapes[`${kind} after many names`] = n => `${`"password"${run.repeat(32)}`.repeat(n / (10 + 32 * run.length))}x`;
+    shapes[`${kind} in a literal`] = n => `{password${run.repeat(n / run.length)}x`;
+    shapes[`${kind} in many percent-encoded literals`] = n => encodeURIComponent(`{password${run.repeat(32)}`).repeat(n / 120);
+  }
+  shapes['separators in the names of literals'] = n => `%7Bpa${'_'.repeat(n)}ssworx`;
+  shapes['many literals that nearly match'] = n => '%7Bpassworx: '.repeat(n / 13);
+  const time = text => Math.min(...Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    findTextLeaks(text);
+    return performance.now() - start;
+  }));
+  const slow = [];
+  for (const [shape, make] of Object.entries(shapes)) {
+    time(make(25_000));
+    const [small, large] = [time(make(25_000)), time(make(200_000))];
+    // Below a few milliseconds the timer, not the work, decides the ratio.
+    if (large > 20 && large / small > 24) slow.push(`${shape}: ${small.toFixed(1)} ms, then ${large.toFixed(1)} ms`);
   }
   assert.deepEqual(slow, []);
 });

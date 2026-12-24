@@ -2102,8 +2102,8 @@ class RedactorTest {
 
     @Test
     void keepsAnEscapedColonBeforeAFieldsColonAndMasksEscapedWhitespaceBeforeOne() {
-        // #368, the second class: an escaped colon before a field's colon is no separator, so a null or masked value
-        // there is kept as it is; a quoted copy of a field with escaped whitespace before its colon and a null value is
+        // #368, the second class: behind an escaped colon before a field's colon a null or masked value is kept as it is
+        // (masksAMembersValueBehindEverySeparatorFormTheCheckReads masks any other); a quoted copy of a field with escaped whitespace before its colon and a null value is
         // masked whole. replay/test/leaks.test.mjs checks the check's verdict on the same shapes at all three entry points.
         List<String> names = List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
                 "private_key", "secret", "client_assertion", "assertion", "apiKey");
@@ -2119,6 +2119,71 @@ class RedactorTest {
                     assertEquals(atLevel(Redactor.MASK, level), Redactor.redact(text), text);
                 }
             }
+        }
+    }
+
+    /** What may stand between a member's closing quote and its colon when an escaped colon is part of it. */
+    private static final List<String> SEPARATOR_FORMS = List.of("\\:", "\\\\:", " \\:", "\\: ", "\t\\\\:\u00a0", "\\:\\:");
+
+    @Test
+    void masksAMembersValueBehindEverySeparatorFormTheCheckReads() {
+        // An escaped colon between a member's closing quote and its colon reads as a separator there: a secret field's or
+        // JWK private member's value of any kind is masked, at JSON-in-string levels 0 to 2, braced or after prose, as a
+        // text and in a tree. replay/test/leaks.test.mjs checks the check's verdict on the same shapes. A null and a value
+        // that already is the mask are read as behind a space.
+        String value = "dummyV4lue9";
+        List<String> fields = new ArrayList<>();
+        for (String name : List.of("password", "client_secret", "access_token", "refresh_token", "id_token", "api_key",
+                "private_key", "secret", "client_assertion", "assertion", "apiKey")) {
+            fields.add("\"" + name + "\"@");
+        }
+        for (String name : List.of("d", "p", "q", "dp", "dq", "qi", "oth", "k")) {
+            fields.add("\"kty\":\"" + (name.equals("k") ? "oct" : "RSA") + "\",\"" + name + "\"@");
+        }
+        List<String> wrong = new ArrayList<>();
+        int texts = 0;
+        for (String field : fields) {
+            for (String colon : SEPARATOR_FORMS) {
+                for (String member : List.of("\"" + value + "\"", value, "90210777", "{\"a\":\"" + value + "\"}",
+                        "[\"" + value + "\"]", "\"" + value)) {
+                    String spelled = field.replace("@", colon + ":") + member;
+                    for (String shape : List.of("{" + spelled + "}", "{\"n\":1," + spelled + "}", "note " + spelled)) {
+                        for (int level = 0; level <= 2; level++) {
+                            String in = atLevel(shape, level);
+                            for (String out : List.of(Redactor.redact(in), String.valueOf(Redactor.redactTree(in)),
+                                    String.valueOf(Redactor.redactTree(Map.of("body", in))))) {
+                                texts++;
+                                if (out.contains(value) || out.contains("90210777")) {
+                                    wrong.add(in);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(19 * 6 * 6 * 3 * 3 * 3, texts);
+        int total = texts;
+        assertEquals(List.of(), wrong.subList(0, Math.min(3, wrong.size())),
+                () -> wrong.size() + " of " + total + " texts keep the value");
+        // After prose the text up to the member's colon stays.
+        assertEquals("note \"password\"\\::\"" + Redactor.MASK + "\"", Redactor.redact("note \"password\"\\::\"" + value + "\""));
+        // A null or masked value is kept between braces, and after prose wherever it is with a space there instead.
+        for (String field : fields) {
+            for (String colon : SEPARATOR_FORMS) {
+                for (String member : List.of("null", "\"" + Redactor.MASK + "\"")) {
+                    for (int level = 0; level <= 2; level++) {
+                        assertKept(atLevel("{" + field.replace("@", colon + ":") + member + "}", level));
+                        String text = atLevel("note " + field.replace("@", colon + ":") + member, level);
+                        String spaced = atLevel("note " + field.replace("@", colon.replaceAll("\\\\+:", " ") + ":") + member, level);
+                        assertEquals(Redactor.redact(spaced).equals(spaced), Redactor.redact(text).equals(text), text);
+                    }
+                }
+            }
+        }
+        // A name that is no secret name, and a private member's name outside a JWK, keep their values.
+        for (String kept : List.of("{\"note\"\\::\"" + value + "\"}", "{\"d\"\\::\"" + value + "\"}")) {
+            assertKept(kept);
         }
     }
 
