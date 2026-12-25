@@ -309,13 +309,13 @@ class MaskedTextTest {
             assertEquals("Payer does not report its CRD IG version", f.title());
         }
 
-        /** Discovery is read first, so a match found after it is no proof; a mismatch is evidence of its own. */
+        /** Discovery is read first, so a version found after it proves neither a match nor a mismatch. */
         @Test
-        void anIgVersionFoundInAnotherAnswerIsNoPassWhenDiscoveryWasMasked() {
-            Finding match = assertOnlyNotJudged(igVersion(MASK, "2.0.1"));
-            assertTrue(match.evidence().contains("payer: 2.0.1"), match::evidence);
-            assertOnly(igVersion(MASK, "2.1.0"), Severity.WARN);
-            assertOnly(igVersion(MASK, "1.0.0"), Severity.FAIL);
+        void anIgVersionFoundInAnotherAnswerIsNotJudgedWhenDiscoveryWasMasked() {
+            for (String named : List.of("2.0.1", "2.1.0", "1.0.0")) {
+                Finding found = assertOnlyNotJudged(igVersion(MASK, named));
+                assertTrue(found.evidence().contains("payer: " + named), found::evidence);
+            }
             assertOnly(igVersion("{\"services\":[]}", "2.0.1"), Severity.PASS);
             assertOnly(igVersion(500, MASK, "2.0.1"), Severity.PASS);
         }
@@ -609,6 +609,21 @@ class MaskedTextTest {
                     "2.0.1"));
             assertEquals(List.of(), HookAnswerRules.brokenBy(json("{\"cards\":[]}"), discovery(500, MASK), json(wrong),
                     "2.0.1"));
+        }
+
+        /** A readable hook answer is the checks' to judge, but not the version beside a masked discovery answer. */
+        @Test
+        void besideAReadableHookAnswerOnlyTheVersionRuleIsAskedAndOnlyWhenDiscoveryWasMasked() {
+            JsonNode silent = json("{\"services\":[]}");
+            JsonNode wrong = json("{\"extension\":{\"igVersion\":\"1.0.0\"}}");
+            JsonNode noCards = json("{}");
+            assertEquals(List.of("ig.version"),
+                    HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, MASK), wrong, "2.0.1"));
+            assertEquals(List.of(),
+                    HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, MASK), silent, "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenByMaskedDiscovery(noCards, discovery(200, "{\"services\":[]}"),
+                    wrong, "2.0.1"));
+            assertEquals(List.of(), HookAnswerRules.brokenByMaskedDiscovery(noCards, null, wrong, "2.0.1"));
         }
 
         /** The version rule writes the answer anew, which must work at any depth that can be read. */

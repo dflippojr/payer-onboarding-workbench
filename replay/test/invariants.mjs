@@ -60,9 +60,24 @@ const AUTH_SCHEMES = new Set(['basic', 'bearer', 'concealed', 'digest', 'dpop', 
 const SECRET_FIELD_SET = new Set(SECRET_FIELDS);
 const SENSITIVE_HEADER_SET = new Set(SENSITIVE_HEADERS);
 
+/**
+ * The name `name` folds to under Unicode case folding: the one spelling a secret name is compared in, wherever it stands.
+ * U+017F LATIN SMALL LETTER LONG S folds to s and KELVIN SIGN to k, as no other character but an ASCII letter folds to a
+ * letter of a name. {@link foldedLetter} is the same fold for the patterns that spell a secret name out.
+ */
+const folded = name => name.toLowerCase().replaceAll('\u017F', 's');
+
+/** Each letter of a secret name in every spelling that folds to it ({@link folded}), for a pattern with or without the i flag. */
+const foldedLetter = letter => (letter === 's' ? '[Ss\u017F]' : letter === 'k' ? '[Kk\u212A]' : `[${letter.toUpperCase()}${letter}]`);
+
+/** The letters a name is spelled with, as the body of a character class. */
+const NAME_LETTERS = 'A-Za-z\u212A\u017F';
+
+/** Whether a member or form key named `name` is a secret field, whatever _ and - it holds. */
+const isSecretField = name => SECRET_FIELD_SET.has(folded(name).replace(/[_-]/g, ''));
+
 /** Whether a member, key or header named `name` holds a secret. */
-const isSecretName = name => SECRET_FIELD_SET.has(name.toLowerCase().replace(/[_-]/g, ''))
-  || SENSITIVE_HEADER_SET.has(name.toLowerCase());
+const isSecretName = name => isSecretField(name) || SENSITIVE_HEADER_SET.has(folded(name));
 
 /** Whether a value named `name` may keep its scheme in front of the mask. */
 const keepsScheme = name => name.toLowerCase().endsWith('authorization');
@@ -671,50 +686,71 @@ const SIGNATURE_SYMBOL = /[+/=]|\\+(?:\/|u00(?:2[BbFf]|3[Dd]))/y;
 /** Any armor header, in any letter case. */
 const ARMOR = /-----BEGIN [A-Z0-9 ]*-----/i;
 
-/** A lower-case name as a pattern for every spelling that lower-cases to it: KELVIN SIGN lower-cases to k. */
-const lowerCasedTo = lower => lower.replaceAll('k', '[k\u212A]');
+/** A secret field name, each letter folded ({@link foldedLetter}), with any number of _ or - around and between its letters. */
+const FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map(foldedLetter).join('[_-]*')).join('|')})[_-]*`;
 
-/** A secret field name with any number of _ or - around and between its letters. */
-const FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => lowerCasedTo(name.split('').join('[_-]*'))).join('|')})[_-]*`;
+/** The credential header names, each letter folded, with `dash` for each -. */
+const headerNames = dash => SENSITIVE_HEADERS.map(name => name.split('')
+  .map(letter => (letter === '-' ? dash : foldedLetter(letter))).join('')).join('|');
 
 /** A credential header name. */
-const HEADER_NAME = lowerCasedTo(SENSITIVE_HEADERS.join('|'));
+const HEADER_NAME = headerNames('-');
+
+/**
+ * Where the word that is a form key starts: a word boundary, which knows ASCII letters only, or before a long s where an s
+ * in its place would start a word.
+ */
+const KEY_START = String.raw`(?:\b(?!\u017F)|(?<![A-Za-z0-9_])(?=\u017F))`;
 
 /**
  * A form or query key (1) at a word start and its value (2), which runs to an ampersand, whitespace, a quote or a
  * backslash that starts a JSON escape.
  */
-const FORM_SECRET = new RegExp(String.raw`(?<![_-])(?=[_-]*?\b)(${FIELD_KEY})=((?:[^&${WS}"\\]|\\\\|\\(?![nrtbf"]))*)`, 'gi');
+const FORM_SECRET = new RegExp(String.raw`(?<![_-])(?=[_-]*?${KEY_START})(${FIELD_KEY})=((?:[^&${WS}"\\]|\\\\|\\(?![nrtbf"]))*)`, 'gi');
 
-/**
- * A form or query key spelled with letters, _, - and percent escapes (1), and its equals sign: a key with escapes is the
- * name they spell. It starts where no letter, digit, separator or escape stands before it, or right after a JSON escape.
- */
-const ENCODED_FORM_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_%-])|(?<=\\[nrtbf]))((?:[A-Za-z\u212A_-]|%[0-9A-Fa-f]{2})+)=`, 'g');
+/** A run of the characters a form or query key may be spelled with: letters, _, - and percent escapes. */
+const ENCODED_KEY_RUN = new RegExp(`(?:[${NAME_LETTERS}_-]|%[0-9A-Fa-f]{2})+`, 'g');
+
+/** The most long s a secret field name can be spelled with, one for each s in it. */
+const MOST_LONG_S = Math.max(...SECRET_FIELDS.map(name => name.split('s').length - 1));
 
 /** A form value from its equals sign, as FORM_SECRET reads one. */
 const FORM_VALUE = new RegExp(String.raw`(?:[^&${WS}"\\]|\\\\|\\(?![nrtbf"]))*`, 'y');
 
 /** Whether a form key spelled with percent escapes spells a secret field name, however its bytes are read as UTF-8. */
 function spellsASecretField(key) {
-  return ['bytes', 'dropped', 'lenient'].some(malformed => SECRET_FIELD_SET.has(
-    key.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => percentDecoded(run, malformed)).toLowerCase().replace(/[_-]/g, '')));
+  return ['bytes', 'dropped', 'lenient'].some(malformed => isSecretField(
+    key.replace(/(?:%[0-9A-Fa-f]{2})+/g, run => percentDecoded(run, malformed))));
+}
+
+/**
+ * Whether the run of key characters `run` (ENCODED_KEY_RUN), behind the character `before`, ends in a key with an escape
+ * that spells a secret field name. A key starts with the run where the run starts a word, behind the letter of a JSON
+ * escape, or right behind a long s, which before a name is no letter of it, as before a key in prose. A name
+ * holds at most MOST_LONG_S of them, so only the last few places are read, and each run a fixed number of times.
+ */
+function endsInAnEncodedKey(run, before) {
+  if (!run.includes('%')) return false;
+  if (!/[0-9%]/.test(before) && spellsASecretField(run)) return true;
+  if (before === '\\' && /^[nrtbf]/.test(run) && spellsASecretField(run.slice(1))) return true;
+  for (let left = MOST_LONG_S, at = run.lastIndexOf('\u017F'); left >= 0 && at >= 0; left--) {
+    if (spellsASecretField(run.slice(at + 1))) return true;
+    at = at === 0 ? -1 : run.lastIndexOf('\u017F', at - 1);
+  }
+  return false;
 }
 
 /** Flags each form secret whose key only its percent escapes spell, unless its value is the mask, ended. */
 function judgeEncodedFormKeys(text, scan) {
   if (!text.includes('%')) return;
-  ENCODED_FORM_KEY.lastIndex = 0;
-  for (let m = ENCODED_FORM_KEY.exec(text); m; m = ENCODED_FORM_KEY.exec(text)) {
-    if (!m[1].includes('%') || !spellsASecretField(m[1])) {
-      // Read again from the next character, where a key after a JSON escape may start.
-      ENCODED_FORM_KEY.lastIndex = m.index + 1;
-      continue;
-    }
-    FORM_VALUE.lastIndex = m.index + m[0].length;
+  ENCODED_KEY_RUN.lastIndex = 0;
+  for (let m = ENCODED_KEY_RUN.exec(text); m; m = ENCODED_KEY_RUN.exec(text)) {
+    const equals = m.index + m[0].length;
+    if (text[equals] !== '=' || !endsInAnEncodedKey(m[0], text[m.index - 1] ?? '')) continue;
+    FORM_VALUE.lastIndex = equals + 1;
     const value = FORM_VALUE.exec(text)[0];
-    if (!value.startsWith(MASK) || !endsMasked(value, MASK.length, 'end')) scan.flag('form secret', m[0] + value);
-    ENCODED_FORM_KEY.lastIndex = m.index + m[0].length + value.length;
+    if (!value.startsWith(MASK) || !endsMasked(value, MASK.length, 'end')) scan.flag('form secret', `${m[0]}=${value}`);
+    ENCODED_KEY_RUN.lastIndex = equals + 1 + value.length;
   }
 }
 
@@ -725,23 +761,13 @@ function judgeEncodedFormKeys(text, scan) {
 const ARMOR_WORD = /-----[Bb][Ee][Gg][Ii\u0130\u0131][Nn]/;
 
 /**
- * Each letter of a secret field name in every spelling Unicode case folding reads as it, spelled out: an ASCII letter in
- * either case, s also as U+017F LATIN SMALL LETTER LONG S and k as KELVIN SIGN, the only other characters that fold to
- * one. The Redactor spells the same fold for prose keys.
- */
-const foldedLetter = letter => (letter === 's' ? '[Ss\u017F]' : letter === 'k' ? '[Kk\u212A]' : `[${letter.toUpperCase()}${letter}]`);
-
-/** FIELD_KEY with its letters folded (foldedLetter), for a pattern read without the i flag. */
-const FOLDED_FIELD_KEY = `[_-]*(?:${SECRET_FIELDS.map(name => name.split('').map(foldedLetter).join('[_-]*')).join('|')})[_-]*`;
-
-/**
  * A secret field name used as a key in prose, YAML-style or between single quotes: the quote (1), the name (2), the same
  * quote, any separator class character and the colon, then separator class characters but a carriage return or line
- * feed. Its value follows, to proseValueEnd. Read without the i flag, so that only the name folds (FOLDED_FIELD_KEY) and the
+ * feed. Its value follows, to proseValueEnd. Read without the i flag, so that only the name folds (FIELD_KEY) and the
  * letters before it are ASCII ones and KELVIN SIGN, as the Redactor reads them: a long s there is no letter. A JSON
  * escape letter before the key counts in either case, as under the Redactor's case-insensitive match.
  */
-const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbfNRTBF]))('?)(${FOLDED_FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
+const PROSE_KEY = new RegExp(String.raw`(?:(?<![A-Za-z0-9\u212A_-])|(?<=\\[nrtbfNRTBF]))('?)(${FIELD_KEY})\1[${KEY_SEPARATOR}]*:(?:(?![\r\n])[${KEY_SEPARATOR}])*`, 'gu');
 
 /** Whether `spelled`, without the spaces and tabs that end it, is blank or prose: every word all letters, as PROSE_WORD reads one. */
 function keepsWords(spelled) {
@@ -870,8 +896,9 @@ function judgeProseKeys(text, scan) {
     }
     const end = proseValueEnd(text, at, text.length);
     if (!keepsWords(text.slice(at, end))) scan.flag('secret key in prose', key + text.slice(at, end));
-    PROSE_KEY.lastIndex = end;
-    m = PROSE_KEY.exec(text);
+    // A key that starts in the value and ends behind it, its colon on the next line, has a value of its own.
+    PROSE_KEY.lastIndex = at;
+    do m = PROSE_KEY.exec(text); while (m && PROSE_KEY.lastIndex <= end);
   }
 }
 
@@ -883,13 +910,14 @@ const HEADER_LINE = new RegExp(String.raw`(?:^|(?<=[\n\r\u0085\u2028\u2029]))[ \
 
 /**
  * A quoted member name (2) and its colon; (1) is its quote, a plain one or, in JSON held in a JSON string, an escaped
- * one. A secret name holds only letters, _ and -, each also as a \u escape; the whitespace around the colon may be an
- * escaped line break or tab, and between the name and the colon any {@link KEY_SEPARATOR} character or an escaped colon,
- * at any depth of backslashes.
+ * one. A secret name holds only NAME_LETTERS, _ and -, each also as a \u escape; the whitespace around the colon may be an
+ * escaped line break or tab, and between the name and the colon any {@link KEY_SEPARATOR} character. The colon may be any
+ * number of escaped ones, at any depth of backslashes, with or without a plain one behind them.
  */
 const MEMBER_SPACE = String.raw`(?:[${WS}]|\\[nrt])*`;
-const NAME_TO_COLON = String.raw`(?:[${KEY_SEPARATOR}]|\\[nrt]|\\+:)*`;
-const MEMBER_NAME = new RegExp(String.raw`(\\?")((?:[A-Za-z\u212A_-]|\\{1,2}u[0-9A-Fa-f]{4})+)\1${NAME_TO_COLON}:${MEMBER_SPACE}`, 'gu');
+const NAME_SPACE = String.raw`(?:[${KEY_SEPARATOR}]|\\[nrt])*`;
+const LOOSE_COLON = String.raw`(?:(?:${NAME_SPACE}\\+:)+(?:${NAME_SPACE}:)?|${NAME_SPACE}:)`;
+const MEMBER_NAME = new RegExp(String.raw`(\\?")((?:[${NAME_LETTERS}_-]|\\{1,2}u[0-9A-Fa-f]{4})+)\1${LOOSE_COLON}${MEMBER_SPACE}`, 'gu');
 
 /** Whitespace as the loose-key rule reads it: the one policy for recognizing a loosely spelled key and for judging it. */
 const LOOSE_SPACE = `[${KEY_SEPARATOR}]`;
@@ -899,20 +927,12 @@ const GAP = String.raw`(?:${LOOSE_SPACE}|["']|\\+(?:u[0-9A-Fa-f]{4}|[A-Za-z"]))*
 
 /**
  * A secret name, loosely: a field name with any number of _ or - around and between its letters, from the first of
- * them, or a header name.
+ * them, or a header name. Its letters are spelled out in both cases, so LITERAL_KEY, read without the i flag, shares it.
  */
-const SECRET_NAME = new RegExp(`(?<![_-])${FIELD_KEY}|${HEADER_NAME.replaceAll('-', '[_-]?')}`, 'gi');
-
-/**
- * SECRET_NAME with its letters folded (foldedLetter) and spelled out, read without the i flag: the name of a key in
- * object-literal spelling. LITERAL_KEY and the reading of its value (holdsALiteralKey) share it, so that a key that
- * starts a literal is always a secret name.
- */
-const LITERAL_NAME = new RegExp(`(?<![_-])${FOLDED_FIELD_KEY}|${SENSITIVE_HEADERS.map(name => name.split('')
-  .map(letter => (letter === '-' ? '[_-]?' : foldedLetter(letter))).join('')).join('|')}`, 'g');
+const SECRET_NAME = new RegExp(`(?<![_-])${FIELD_KEY}|${headerNames('[_-]?')}`, 'g');
 
 /** A secret name without quotes, its colon and the quote that opens its value: a key in object-literal spelling. */
-const LITERAL_KEY = new RegExp(`${LOOSE_SPACE}*(?:${LITERAL_NAME.source})${LOOSE_SPACE}*:${LOOSE_SPACE}*"`, 'yu');
+const LITERAL_KEY = new RegExp(`${LOOSE_SPACE}*(?:${SECRET_NAME.source})${LOOSE_SPACE}*:${LOOSE_SPACE}*"`, 'yu');
 
 /** A run of base64 or base64url characters that may spell an opening brace first: its first six bits are those of {. */
 const BASE64_OF_A_BRACE = /(?<![A-Za-z0-9+/_-])e[A-Za-z0-9+/_-]{11,}/g;
@@ -922,7 +942,7 @@ function holdsALiteralKey(text) {
   for (let at = text.indexOf('{'); at >= 0; at = text.indexOf('{', at + 1)) {
     LITERAL_KEY.lastIndex = at + 1;
     // One reading from the first such start on, as for a JSON-looking start that does not parse.
-    if (LITERAL_KEY.test(text)) return namesAKey(LITERAL_NAME, text.slice(at), false);
+    if (LITERAL_KEY.test(text)) return namesAKey(SECRET_NAME, text.slice(at), false);
   }
   return false;
 }

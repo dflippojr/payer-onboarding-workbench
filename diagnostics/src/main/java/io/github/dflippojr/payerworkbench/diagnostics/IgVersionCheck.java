@@ -48,7 +48,7 @@ public final class IgVersionCheck implements DiagnosticCheck {
             if (obs.discovery() == null || !Support.isSuccess(obs.discovery().status())) {
                 return List.of();
             }
-            if (discoveryMasked(obs) || obs.hookResponses().stream()
+            if (discoveryMasked(obs.discovery()) || obs.hookResponses().stream()
                     .anyMatch(hook -> Masked.mayHideWords(hook.exchange().responseBody()))) {
                 return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
                         "What could be read of the answers does not say which version of the CRD implementation guide "
@@ -75,15 +75,15 @@ public final class IgVersionCheck implements DiagnosticCheck {
                             + "either side would go unnoticed.",
                     evidence, "Set igVersion to " + shown + " on the connection record."));
         }
+        if (discoveryMasked(obs.discovery())) {
+            return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
+                    "A hook response names a version of the CRD implementation guide, but which version discovery names, "
+                            + "which is read first, is not known.",
+                    evidence));
+        }
         String want = normalize(expected);
         String got = normalize(o.version());
         if (want.equals(got)) {
-            if (discoveryMasked(obs)) {
-                return List.of(Masked.notJudged(CHECK_ID, "CRD IG version",
-                        "A hook response names the version the connection record expects, but which version discovery "
-                                + "names, which is read first, is not known.",
-                        evidence));
-            }
             return List.of(new Finding(CHECK_ID, Severity.PASS, "CRD IG version matches (" + shown + ")",
                     "The payer follows the CRD implementation guide version the connection record expects.",
                     evidence, null));
@@ -116,9 +116,8 @@ public final class IgVersionCheck implements DiagnosticCheck {
     }
 
     /** Whether nothing is left of a discovery answer that {@link #fromDiscovery} would read. */
-    private static boolean discoveryMasked(RunObservations obs) {
-        return obs.discovery() != null && obs.discovery().status() == 200
-                && Masked.whole(obs.discovery().responseBody());
+    static boolean discoveryMasked(HttpExchange discovery) {
+        return discovery != null && discovery.status() == 200 && Masked.whole(discovery.responseBody());
     }
 
     /**

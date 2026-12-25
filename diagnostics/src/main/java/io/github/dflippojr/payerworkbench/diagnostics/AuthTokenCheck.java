@@ -30,7 +30,7 @@ public final class AuthTokenCheck implements DiagnosticCheck {
             + "and caches nothing else";
 
     /** A JSON number with a fraction or exponent, which Jackson reads as a double. */
-    private static final Pattern JSON_FLOAT = Pattern.compile("-?[0-9]+(\\.[0-9]+([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)");
+    private static final Pattern JSON_FLOAT = Pattern.compile("(?<![0-9])-?[0-9]++(\\.[0-9]+([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)");
 
     @Override
     public String id() {

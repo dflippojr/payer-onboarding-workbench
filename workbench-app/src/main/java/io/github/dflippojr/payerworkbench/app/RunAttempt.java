@@ -54,6 +54,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static io.github.dflippojr.payerworkbench.app.OnboardingRunner.AUTHENTICATE;
 import static io.github.dflippojr.payerworkbench.app.OnboardingRunner.CONNECTION_RECORD_CHECK;
@@ -488,7 +489,7 @@ final class RunAttempt {
 
     private Outcome parse(Map<String, Object> details) {
         HttpExchange exchange = hookResponses.getLast().exchange();
-        if (exchange.responseBody() != null && exchange.responseBody().strip().equals(Redactor.MASK)) {
+        if (maskedWhole(exchange)) {
             return parseMasked(details);
         }
         JsonNode json = readJson(exchange.responseBody());
@@ -556,8 +557,36 @@ final class RunAttempt {
         if (!problems.isEmpty()) {
             return Outcome.fail("Parsed " + cards.size() + " cards, but " + String.join("; ", problems));
         }
+        String masked = brokenByMaskedDiscovery();
+        if (masked != null) {
+            return Outcome.fail(masked);
+        }
         return Outcome.pass("Parsed " + cards.size() + " cards, " + actions.size() + " system actions and "
                 + coverageInformation.size() + " coverage-information entries");
+    }
+
+    /**
+     * What the payer's answers break that no check can read because the discovery answer was masked whole, or null: the
+     * rules read both as the payer sent them, and only check ids are shown.
+     */
+    private String brokenByMaskedDiscovery() {
+        if (!maskedWhole(discovery)) {
+            return null;
+        }
+        JsonNode answer = readJson(recorder.events(PayerCallPhase.HOOK).getLast().responseBody());
+        List<String> broken = rules(() -> HookAnswerRules.brokenByMaskedDiscovery(answer, discovery, discoveryDocument(),
+                record.igVersion()));
+        if (broken == null) {
+            return "The rules for the discovery answer could not be applied; its text was masked, so the reason is not shown";
+        }
+        return broken.isEmpty() ? null : "The payer's answers break the rules of " + String.join(", ", broken)
+                + "; the text of the discovery answer was masked, so the problems are not shown";
+    }
+
+    /** Whether nothing is left of the answer as it was recorded. */
+    private static boolean maskedWhole(HttpExchange recorded) {
+        return recorded != null && recorded.responseBody() != null
+                && recorded.responseBody().strip().equals(Redactor.MASK);
     }
 
     private Outcome tooManyCards(int count, Map<String, Object> details) {
@@ -604,8 +633,13 @@ final class RunAttempt {
 
     /** The checks an original answer breaks, or null when they failed: their exception could quote it. */
     static List<String> brokenRules(JsonNode answer, HttpExchange recorded, JsonNode discovery, String igVersion) {
+        return rules(() -> HookAnswerRules.brokenBy(answer, recorded, discovery, igVersion));
+    }
+
+    /** What {@code rules} give, or null when they failed: their exception could quote an original answer. */
+    private static List<String> rules(Supplier<List<String>> rules) {
         try {
-            return HookAnswerRules.brokenBy(answer, recorded, discovery, igVersion);
+            return rules.get();
         } catch (RuntimeException e) {
             return null;
         }
