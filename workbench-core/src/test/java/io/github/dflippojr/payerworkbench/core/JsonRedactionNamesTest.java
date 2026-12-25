@@ -2,6 +2,7 @@ package io.github.dflippojr.payerworkbench.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,6 +26,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -273,17 +275,66 @@ class JsonRedactionNamesTest {
      * The index's cost per name does not grow with the other names: each shape of {@link #indexShapes} holds names
      * chosen against it (names chosen to collide in a hash, names that branch at one position over many distinct
      * characters, and names each a prefix of the next past a long shared beginning), and adding all of them must take
-     * time that grows about linearly with their total length, by the growth of CPU time over eight times the length.
-     * The timeout only ends a hang.
+     * a number of steps that grows about linearly with their total length, over eight times the size. {@link IndexSteps}
+     * counts the steps (#476): the time per step grows with the size of the index by an amount that depends on the
+     * JIT compiler, the heap and the computer, so a clock can put a linear index over the limit. The limit is the one
+     * the timed checks use. The timeout only ends a hang.
      */
     @Test
-    void indexesNamesInLinearTime() {
+    void indexesNamesInLinearTime() throws IOException {
+        IndexSteps index = new IndexSteps(CompiledSource.read("JsonRedaction"));
         List<List<String>> small = indexShapes(1);
         List<List<String>> large = indexShapes(8);
-        List<String> tooSlow = assertTimeoutPreemptively(Duration.ofMinutes(2),
-                () -> RedactorTest.growthBeyondLinear(small, large, JsonRedactionNamesTest::totalLength,
-                        JsonRedactionNamesTest::addAll));
-        assertTrue(tooSlow.isEmpty(), () -> "time grows faster than linearly: " + tooSlow);
+        double maxExponent = Math.log(RedactorTest.MAX_GROWTH_PER_DOUBLING) / Math.log(2);
+        List<String> tooSlow = assertTimeoutPreemptively(Duration.ofMinutes(2), () -> {
+            List<String> slow = new ArrayList<>();
+            for (int shape = 0; shape < small.size(); shape++) {
+                long smallSteps = index.toAdd(small.get(shape));
+                long largeSteps = index.toAdd(large.get(shape));
+                assertTrue(smallSteps >= small.get(shape).size(), "at least one step per name is counted");
+                double stepRatio = (double) largeSteps / smallSteps;
+                double lengthRatio = (double) totalLength(large.get(shape)) / totalLength(small.get(shape));
+                double exponent = Math.log(stepRatio) / Math.log(lengthRatio);
+                if (exponent >= maxExponent) {
+                    slow.add(String.format(Locale.ROOT, "shape %d (steps x%.1f over length x%.1f, exponent %.2f)",
+                            shape + 1, stepRatio, lengthRatio, exponent));
+                }
+            }
+            return slow;
+        });
+        assertTrue(tooSlow.isEmpty(), () -> "steps grow faster than linearly: " + tooSlow);
+    }
+
+    /**
+     * What {@link #indexesNamesInLinearTime} measures depends on the names alone (#476): the same names measured twice
+     * cost the same, for every shape and size.
+     */
+    @Test
+    void measuresTheSameCostForTheSameNames() throws IOException {
+        IndexSteps index = new IndexSteps(CompiledSource.read("JsonRedaction"));
+        for (int scale : new int[] {1, 8}) {
+            List<List<String>> shapes = indexShapes(scale);
+            assertEquals(shapes.stream().map(index::toAdd).toList(), shapes.stream().map(index::toAdd).toList(),
+                    "cost at scale " + scale);
+        }
+    }
+
+    /** {@link IndexSteps} counts loops with and without braces, copies, new arrays and whole compares, and no less. */
+    @Test
+    void countsEachKindOfStep() throws IOException {
+        String source = CompiledSource.read("JsonRedaction");
+        List<String> names = List.of("ab", "cd", "ef");
+        long steps = new IndexSteps(source).toAdd(names);
+        String start = "        boolean add(String name) {\n";
+        Map.of("for (int i = 0; i < 10; i++) size += 0;", 10L, "for (int i = 0; i < 10; i++) { size += 0; }", 10L,
+                "int[] made = new int[7];", 7L, "Arrays.copyOf(at, 9);", 9L, "name.equals(null);", 3L)
+                .forEach((code, cost) -> assertEquals(steps + cost * names.size(),
+                        new IndexSteps(CompiledSource.replaceOnce(source, start, start + code)).toAdd(names), code));
+        for (String unknown : List.of("Arrays.fill(new int[7], 1);", "name.indexOf('x');", "String twice = name + name;",
+                "new Object();")) {
+            String variant = CompiledSource.replaceOnce(source, start, start + unknown);
+            assertThrows(AssertionError.class, () -> new IndexSteps(variant), unknown);
+        }
     }
 
     /**
@@ -406,18 +457,9 @@ class JsonRedactionNamesTest {
         return total;
     }
 
-    private static void addAll(List<String> names) {
-        JsonRedaction.Names index = new JsonRedaction.Names();
-        for (String name : names) {
-            if (!index.add(name)) {
-                throw new AssertionError("a distinct name was taken for another");
-            }
-        }
-    }
-
     private static String escaped(String name) {
         StringBuilder out = new StringBuilder();
-        name.chars().forEach(c -> out.append(String.format(java.util.Locale.ROOT, "\\u%04X", c)));
+        name.chars().forEach(c -> out.append(String.format(Locale.ROOT, "\\u%04X", c)));
         return out.toString();
     }
 
