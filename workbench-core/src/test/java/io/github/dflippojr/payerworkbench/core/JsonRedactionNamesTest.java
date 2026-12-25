@@ -287,6 +287,19 @@ class JsonRedactionNamesTest {
     }
 
     /**
+     * What {@link #indexesNamesInLinearTime} measures depends on the names alone (#476): the same names measured twice
+     * cost the same, for every shape and size.
+     */
+    @Test
+    void measuresTheSameCostForTheSameNames() {
+        for (int scale : new int[] {1, 8}) {
+            List<List<String>> shapes = indexShapes(scale);
+            assertEquals(shapes.stream().map(JsonRedactionNamesTest::indexCost).toList(),
+                    shapes.stream().map(JsonRedactionNamesTest::indexCost).toList(), "cost at scale " + scale);
+        }
+    }
+
+    /**
      * The name checks on the structural path take time about linear in the text for names chosen against them: each
      * shape of {@link #indexShapes}, at a smaller size, is one object of those names, redacted as a text and as a
      * tree, and must be kept as it is (so the checks run on every name and nothing is masked whole) in time that grows
@@ -404,6 +417,14 @@ class JsonRedactionNamesTest {
             total += name.length() + 1;
         }
         return total;
+    }
+
+    /** What it costs to add {@code names} to an empty index: CPU nanoseconds of this thread. */
+    private static long indexCost(List<String> names) {
+        java.lang.management.ThreadMXBean threads = java.lang.management.ManagementFactory.getThreadMXBean();
+        long start = threads.getCurrentThreadCpuTime();
+        addAll(names);
+        return threads.getCurrentThreadCpuTime() - start;
     }
 
     private static void addAll(List<String> names) {
