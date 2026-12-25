@@ -737,7 +737,7 @@ class RedactorTest {
     /** Shortest timed run in {@link #findsJwksInLinearTime}, so that a fast shape is not timed as clock noise. */
     private static final long MIN_SAMPLE_NANOS = 1_000_000L;
     /** Growth in time allowed per doubling of length: linear growth doubles the time, quadratic quadruples it. */
-    private static final double MAX_GROWTH_PER_DOUBLING = 2.5;
+    static final double MAX_GROWTH_PER_DOUBLING = 2.5;
 
     /**
      * Guards against a quadratic regression in the JWK search: redaction must take time that grows about linearly
